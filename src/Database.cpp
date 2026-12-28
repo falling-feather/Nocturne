@@ -1,10 +1,14 @@
 #include "Database.h"
+#include "ManagedStorage.h"
 #include "WorkspaceStore.h"
+#include "MemoryLibrary.h"
+#include "StyleLibrary.h"
+#include "MetadataStore.h"
 
 #include <QCryptographicHash>
 #include <QDir>
+#include <QFileInfo>
 #include <QMetaType>
-#include <QRegularExpression>
 #include <QSet>
 #include <QSqlDatabase>
 #include <QSqlError>
@@ -14,12 +18,14 @@
 #include <QVariant>
 #include <QVector>
 #include <QCoreApplication>
+#include <QUrl>
+#include <QUuid>
 
 #include <algorithm>
 
 namespace {
 
-constexpr int kSchemaVersion = 7;
+constexpr int kSchemaVersion = 11;
 constexpr int kExcerptLength = 180;
 
 void clearError(QString *error)
@@ -71,18 +77,6 @@ QDateTime fromStorageDateTime(const QVariant &value)
     if (!dateTime.isValid())
         dateTime = QDateTime::fromString(text, Qt::ISODate);
     return dateTime;
-}
-
-QByteArray contentHash(const QString &html)
-{
-    return QCryptographicHash::hash(html.toUtf8(), QCryptographicHash::Sha256);
-}
-
-QString noteExcerpt(const QString &plainText)
-{
-    QString excerpt = plainText;
-    excerpt.replace(QRegularExpression(QStringLiteral("\\s+")), QStringLiteral(" "));
-    return excerpt.trimmed().left(kExcerptLength);
 }
 
 QString normalizedKind(const QString &kind)
@@ -146,6 +140,17 @@ QString ftsPhrase(QString filter)
     return QStringLiteral("\"") + filter + QStringLiteral("\"");
 }
 
+bool hasThreeCharacters(QStringView text)
+{
+    // SQLite trigrams count Unicode code points, not UTF-16 units.
+    int count = 0;
+    for (const QChar ch : text) {
+        if (!ch.isLowSurrogate() && ++count == 3)
+            return true;
+    }
+    return false;
+}
+
 QSqlDatabase openedDatabase(const QString &connectionName, QString *error)
 {
     if (!QSqlDatabase::contains(connectionName)) {
@@ -187,6 +192,105 @@ bool executeSchemaStatement(QSqlDatabase &database,
         return true;
     setError(error, queryError(QStringLiteral("初始化数据库失败"), query));
     return false;
+}
+
+// The external-content table also holds trash. FTS5's built-in 'rebuild'
+// would index those rows again even though the normal triggers exclude them.
+bool rebuildLiveSearch(QSqlDatabase& db, QString* error)
+{
+    return executeSchemaStatement(db, "INSERT INTO notes_fts(notes_fts) VALUES('delete-all')", error)
+        && executeSchemaStatement(db, "INSERT INTO notes_fts(rowid,title,plain_text) "
+                                     "SELECT id,title,plain_text FROM notes WHERE deleted_at IS NULL", error)
+        && executeSchemaStatement(db, "INSERT INTO notes_fts(notes_fts) VALUES('optimize')", error);
+}
+
+bool ensureSearchIndex(QSqlDatabase& database, int previousVersion, bool& enabled, QString* error)
+{
+    QSqlQuery probe(database);
+    if (!probe.exec("SELECT name,sql FROM sqlite_master WHERE name IN "
+                    "('notes_fts','notes_fts_ai','notes_fts_ad','notes_fts_au','notes_fts_au_v2')")) {
+        setError(error, queryError(QStringLiteral("检查全文索引失败"), probe));
+        return false;
+    }
+    QSet<QString> present;
+    bool guarded = false;
+    while (probe.next()) {
+        const auto name = probe.value(0).toString();
+        present.insert(name);
+        if (name == "notes_fts_au_v2")
+            guarded = probe.value(1).toString().contains("old.plain_text IS NOT new.plain_text");
+    }
+    probe.finish();
+
+    // A partial setup may have missed edits. A complete v10/v11 index only
+    // needs the new update guard; do not rebuild its content on every launch.
+    const bool rebuild = previousVersion < 10 || !present.contains("notes_fts")
+        || !present.contains("notes_fts_ai") || !present.contains("notes_fts_ad")
+        || !present.contains("notes_fts_au_v2");
+    if (!rebuild && guarded && !present.contains("notes_fts_au")) {
+        enabled = true;
+        return true;
+    }
+
+    if (!executeSchemaStatement(database, "BEGIN IMMEDIATE", error))
+        return false;
+    QSqlQuery fts(database);
+    if (!fts.exec("CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5("
+                  "title, plain_text, content='notes', content_rowid='id', tokenize='trigram')")) {
+        const auto reason = fts.lastError().databaseText();
+        database.rollback();
+        // Some SQLite builds do not include FTS5 or its trigram tokenizer.
+        if (reason.contains("no such module: fts5") || reason.contains("no such tokenizer: trigram")) {
+            enabled = false;
+            return true;
+        }
+        setError(error, queryError(QStringLiteral("创建全文索引失败"), fts));
+        return false;
+    }
+    if (!executeSchemaStatement(database, "DROP TRIGGER IF EXISTS notes_fts_au", error)
+        || !executeSchemaStatement(database, "DROP TRIGGER IF EXISTS notes_fts_au_v2", error)) {
+        database.rollback();
+        return false;
+    }
+    const QStringList triggerStatements = {
+        QStringLiteral(
+            "CREATE TRIGGER IF NOT EXISTS notes_fts_ai AFTER INSERT ON notes "
+            "WHEN new.deleted_at IS NULL BEGIN "
+            "INSERT INTO notes_fts(rowid, title, plain_text) "
+            "VALUES(new.id, new.title, new.plain_text); END"),
+        QStringLiteral(
+            "CREATE TRIGGER IF NOT EXISTS notes_fts_ad AFTER DELETE ON notes "
+            "WHEN old.deleted_at IS NULL BEGIN "
+            "INSERT INTO notes_fts(notes_fts, rowid, title, plain_text) "
+            "VALUES('delete', old.id, old.title, old.plain_text); END"),
+        QStringLiteral(
+            "CREATE TRIGGER IF NOT EXISTS notes_fts_au_v2 "
+            "AFTER UPDATE OF title, plain_text, deleted_at ON notes "
+            "WHEN old.title IS NOT new.title OR old.plain_text IS NOT new.plain_text "
+            "OR old.deleted_at IS NOT new.deleted_at BEGIN "
+            "INSERT INTO notes_fts(notes_fts, rowid, title, plain_text) "
+            "SELECT 'delete', old.id, old.title, old.plain_text "
+            "WHERE old.deleted_at IS NULL; "
+            "INSERT INTO notes_fts(rowid, title, plain_text) "
+            "SELECT new.id, new.title, new.plain_text "
+            "WHERE new.deleted_at IS NULL; END")
+    };
+
+    for (const QString &statement : triggerStatements) {
+        if (!executeSchemaStatement(database, statement, error)) {
+            database.rollback();
+            return false;
+        }
+    }
+
+    if (rebuild && !rebuildLiveSearch(database, error)) {
+        database.rollback();
+        return false;
+    }
+    if (!commitTransaction(database, error))
+        return false;
+    enabled = true;
+    return true;
 }
 
 bool tableHasColumn(QSqlDatabase &database,
@@ -237,6 +341,7 @@ NoteSummary summaryFromQuery(const QSqlQuery &query)
     record.contentHash = query.value(6).toByteArray();
     record.createdAt = fromStorageDateTime(query.value(7));
     record.updatedAt = fromStorageDateTime(query.value(8));
+    record.metadata={query.value(9).isNull()?std::nullopt:stageFromKey(query.value(9).toString()),query.value(10).isNull()?std::nullopt:purposeFromKey(query.value(10).toString())};
     return record;
 }
 
@@ -279,6 +384,32 @@ TodoRecord todoFromQuery(const QSqlQuery &query)
 }
 
 } // namespace
+
+QByteArray Database::contentHash(const QString& html)
+{
+    return QCryptographicHash::hash(html.toUtf8(), QCryptographicHash::Sha256);
+}
+
+QString Database::noteExcerpt(const QString& plainText)
+{
+    // Keep the existing whitespace rules, but stop as soon as the excerpt
+    // is full. A long note should not need a second full-sized text buffer.
+    const auto text = QStringView(plainText).trimmed();
+    QString excerpt = QStringLiteral("");
+    excerpt.reserve(qMin<qsizetype>(text.size(), kExcerptLength));
+    bool space = false;
+    for (const QChar ch : text) {
+        const bool whitespace = ch == u' ' || (ch >= u'\t' && ch <= u'\r');
+        if (!whitespace || !space)
+            excerpt.append(whitespace ? QChar(u' ') : ch);
+        space = whitespace;
+        if (excerpt.size() == kExcerptLength) {
+            if (excerpt.back().isHighSurrogate()) excerpt.chop(1);
+            break;
+        }
+    }
+    return excerpt;
+}
 
 Database::Database()
     : connectionName_(QStringLiteral("notebook-%1")
@@ -591,6 +722,10 @@ bool Database::open(QString *error)
         }
 
         if (!WorkspaceStore::initialize(database, error)) { database.rollback(); return false; }
+        if (!MemoryLibraryStore::initialize(database, error)) { database.rollback(); return false; }
+        if (!StyleLibraryStore::initialize(database, error)) { database.rollback(); return false; }
+        if (!ManagedStorage::initialize(database, error)) { database.rollback(); return false; }
+        if (!MetadataStore::initialize(database, error)) { database.rollback(); return false; }
         if (!executeSchemaStatement(database,
                                     QStringLiteral("PRAGMA user_version = %1")
                                         .arg(kSchemaVersion),
@@ -602,66 +737,101 @@ bool Database::open(QString *error)
             return false;
     }
 
-    QSqlQuery ftsProbe(database);
-    bool ftsTableExisted = false;
-    ftsProbe.prepare(QStringLiteral(
-        "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'notes_fts'"));
-    if (ftsProbe.exec())
-        ftsTableExisted = ftsProbe.next();
+    // Keep small list fields together. On a large record even a SELECT of the
+    // excerpt alone can otherwise traverse all HTML overflow pages.
+    if (!executeSchemaStatement(database, QStringLiteral(
+            "CREATE INDEX IF NOT EXISTS idx_notes_live_summary ON notes("
+            "updated_at DESC,id DESC,title,excerpt,folder_id,kind,body_revision,content_hash,created_at) "
+            "WHERE deleted_at IS NULL"), error))
+        return false;
 
-    QSqlQuery fts(database);
-    if (fts.exec(QStringLiteral(
-            "CREATE VIRTUAL TABLE IF NOT EXISTS notes_fts USING fts5("
-            "title, plain_text, content='notes', content_rowid='id', tokenize='trigram')"))) {
-        QSqlQuery legacyUpdateTrigger(database);
-        bool triggersReady = legacyUpdateTrigger.exec(QStringLiteral(
-            "DROP TRIGGER IF EXISTS notes_fts_au"));
-        const QStringList triggerStatements = {
-            QStringLiteral(
-                "CREATE TRIGGER IF NOT EXISTS notes_fts_ai AFTER INSERT ON notes "
-                "WHEN new.deleted_at IS NULL BEGIN "
-                "INSERT INTO notes_fts(rowid, title, plain_text) "
-                "VALUES(new.id, new.title, new.plain_text); END"),
-            QStringLiteral(
-                "CREATE TRIGGER IF NOT EXISTS notes_fts_ad AFTER DELETE ON notes "
-                "WHEN old.deleted_at IS NULL BEGIN "
-                "INSERT INTO notes_fts(notes_fts, rowid, title, plain_text) "
-                "VALUES('delete', old.id, old.title, old.plain_text); END"),
-            QStringLiteral(
-                "CREATE TRIGGER IF NOT EXISTS notes_fts_au_v2 "
-                "AFTER UPDATE OF title, plain_text, deleted_at ON notes BEGIN "
-                "INSERT INTO notes_fts(notes_fts, rowid, title, plain_text) "
-                "SELECT 'delete', old.id, old.title, old.plain_text "
-                "WHERE old.deleted_at IS NULL; "
-                "INSERT INTO notes_fts(rowid, title, plain_text) "
-                "SELECT new.id, new.title, new.plain_text "
-                "WHERE new.deleted_at IS NULL; END")
-        };
-
-        for (const QString &statement : triggerStatements) {
-            if (!triggersReady)
-                break;
-            QSqlQuery trigger(database);
-            if (!trigger.exec(statement)) {
-                triggersReady = false;
-                break;
-            }
-        }
-
-        if (triggersReady && (!ftsTableExisted || previousSchemaVersion < kSchemaVersion)) {
-            QSqlQuery rebuild(database);
-            triggersReady = rebuild.exec(QStringLiteral(
-                "INSERT INTO notes_fts(notes_fts) VALUES('rebuild')"));
-        }
-        ftsEnabled_ = triggersReady;
-    }
-
-    return true;
+    if (!ensureSearchIndex(database, previousSchemaVersion, ftsEnabled_, error))
+        return false;
+    return ManagedStorage(*this).ensureDirectories(error);
 }
 
 QString Database::dataDirectory() const
 {
     return dataDirectory_;
+}
+
+bool Database::compactStorage(const QString& directory, QString* error)
+{
+    clearError(error);
+    const auto path = QDir(directory).filePath(QStringLiteral("notebook.sqlite3"));
+    if (!QFileInfo(path).isFile() || ManagedStorage::hasPathLink(path)) {
+        setError(error, QStringLiteral("资料目录不可用，未整理。"));
+        return false;
+    }
+    // Use a separate worker connection to the existing file only. Never run
+    // startup, profile selection or schema migration during maintenance.
+    const auto connection = "compact-" + QUuid::createUuid().toString(QUuid::Id128);
+    const bool done = [&] {
+        auto db = QSqlDatabase::addDatabase("QSQLITE", connection);
+        db.setDatabaseName(QUrl::fromLocalFile(path).toString(QUrl::FullyEncoded) + "?mode=rw");
+        db.setConnectOptions("QSQLITE_OPEN_URI;QSQLITE_BUSY_TIMEOUT=2500");
+        if (!db.open()) {
+            setError(error, databaseError(QStringLiteral("无法打开资料库"), db));
+            return false;
+        }
+        QSqlQuery query(db);
+        if (!query.exec("PRAGMA user_version") || !query.next() || query.value(0).toInt() != kSchemaVersion) {
+            setError(error, QStringLiteral("资料版本不匹配，未整理。"));
+            return false;
+        }
+        query.finish();
+        if (!query.exec("PRAGMA quick_check") || !query.next() || query.value(0).toString() != "ok") {
+            setError(error, QStringLiteral("资料完整性检查未通过，未整理。"));
+            return false;
+        }
+        query.finish();
+        if (!query.exec("BEGIN IMMEDIATE")) {
+            setError(error, queryError(QStringLiteral("资料库正在使用，请稍后重试"), query));
+            return false;
+        }
+        if (!query.exec("SELECT 1 FROM sqlite_master WHERE type='table' AND name='notes_fts'")) {
+            setError(error, queryError(QStringLiteral("检查检索表失败"), query));
+            db.rollback();
+            return false;
+        }
+        const bool hasFts = query.next();
+        query.finish();
+        if (hasFts && !rebuildLiveSearch(db, error)) {
+            db.rollback();
+            return false;
+        }
+        if (!commitTransaction(db, error))
+            return false;
+        if (!query.exec("VACUUM")) {
+            setError(error, queryError(QStringLiteral("未能回收空闲页"), query));
+            return false;
+        }
+        if (!query.exec("PRAGMA wal_checkpoint(TRUNCATE)") || !query.next() || query.value(0).toInt() != 0) {
+            setError(error, QStringLiteral("整理已提交，日志文件仍在使用，将由 SQLite 稍后回收。"));
+            return false;
+        }
+        return true;
+    }();
+    QSqlDatabase::removeDatabase(connection);
+    return done;
+}
+
+qint64 Database::dataVersion() const
+{
+    QSqlQuery query(QSqlDatabase::database(connectionName_, false));
+    return query.exec(QStringLiteral("PRAGMA data_version")) && query.next()
+        ? query.value(0).toLongLong() : -1;
+}
+
+bool Database::hasActiveNotes(QString* error) const
+{
+    clearError(error);
+    QSqlQuery query(QSqlDatabase::database(connectionName_, false));
+    if (!query.exec("SELECT 1 FROM notes WHERE deleted_at IS NULL LIMIT 1")) {
+        setError(error, queryError(QStringLiteral("检查笔记失败"), query));
+        return false;
+    }
+    return query.next();
 }
 
 QList<NoteSummary> Database::listNoteSummaries(const QString &filter,
@@ -674,19 +844,23 @@ QList<NoteSummary> Database::listNoteSummaries(const QString &filter,
     if (!database.isValid())
         return records;
 
+    const QString trimmedFilter = filter.trimmed();
+    const bool useFts = ftsEnabled_ && hasThreeCharacters(trimmedFilter);
     QString sql = QStringLiteral(
         "SELECT n.id, n.title, n.excerpt, n.folder_id, n.kind, "
-        "n.body_revision, n.content_hash, n.created_at, n.updated_at "
-        "FROM notes n WHERE n.deleted_at IS NULL ");
+        "n.body_revision, n.content_hash, n.created_at, n.updated_at, m.stage,m.purpose "
+        "FROM notes n ");
+    if (trimmedFilter.isEmpty() && folderFilter == AllFolders)
+        sql += QStringLiteral("INDEXED BY idx_notes_live_summary ");
+    sql += QStringLiteral("LEFT JOIN note_attributes m ON m.note_id=n.id WHERE n.deleted_at IS NULL ");
 
     if (folderFilter == UnfiledFolder)
         sql += QStringLiteral("AND n.folder_id IS NULL ");
     else if (folderFilter > 0)
         sql += QStringLiteral("AND n.folder_id IN (WITH RECURSIVE tree(id) AS (SELECT :folder_id UNION SELECT f.id FROM folders f JOIN tree t ON f.parent_id=t.id) SELECT id FROM tree) ");
 
-    const QString trimmedFilter = filter.trimmed();
     if (!trimmedFilter.isEmpty()) {
-        if (ftsEnabled_ && trimmedFilter.size() >= 3) {
+        if (useFts) {
             sql += QStringLiteral(
                 "AND n.id IN (SELECT rowid FROM notes_fts "
                 "WHERE notes_fts MATCH :fts_query) ");
@@ -699,11 +873,12 @@ QList<NoteSummary> Database::listNoteSummaries(const QString &filter,
     sql += QStringLiteral("ORDER BY n.updated_at DESC, n.id DESC");
 
     QSqlQuery query(database);
+    query.setForwardOnly(true);
     query.prepare(sql);
     if (folderFilter > 0)
         query.bindValue(QStringLiteral(":folder_id"), folderFilter);
     if (!trimmedFilter.isEmpty()) {
-        if (ftsEnabled_ && trimmedFilter.size() >= 3)
+        if (useFts)
             query.bindValue(QStringLiteral(":fts_query"), ftsPhrase(trimmedFilter));
         else
             query.bindValue(QStringLiteral(":filter"), likePattern(trimmedFilter));
@@ -727,9 +902,9 @@ std::optional<NoteRecord> Database::note(qint64 id, QString *error) const
 
     QSqlQuery query(database);
     query.prepare(QStringLiteral(
-        "SELECT id, title, html, plain_text, excerpt, folder_id, kind, "
-        "body_revision, content_hash, created_at, updated_at "
-        "FROM notes WHERE id = :id AND deleted_at IS NULL"));
+        "SELECT n.id,n.title,n.html,n.plain_text,n.excerpt,n.folder_id,n.kind,"
+        "n.body_revision,n.content_hash,n.created_at,n.updated_at,m.stage,m.purpose "
+        "FROM notes n LEFT JOIN note_attributes m ON m.note_id=n.id WHERE n.id=:id AND n.deleted_at IS NULL"));
     query.bindValue(QStringLiteral(":id"), id);
     if (!query.exec()) {
         setError(error, queryError(QStringLiteral("读取笔记失败"), query));
@@ -737,7 +912,9 @@ std::optional<NoteRecord> Database::note(qint64 id, QString *error) const
     }
     if (!query.next())
         return std::nullopt;
-    return noteFromQuery(query);
+    auto record=noteFromQuery(query);
+    record.metadata={query.value(11).isNull()?std::nullopt:stageFromKey(query.value(11).toString()),query.value(12).isNull()?std::nullopt:purposeFromKey(query.value(12).toString())};
+    return record;
 }
 
 qint64 Database::createNote(const QString &title,
@@ -1114,13 +1291,16 @@ QList<FolderRecord> Database::listFolders(QString *error) const
 
     QSqlQuery query(database);
     if (!query.exec(QStringLiteral(
-            "SELECT id, parent_id, name, sort_order FROM folders "
-            "ORDER BY parent_id IS NOT NULL, parent_id, sort_order, name COLLATE NOCASE"))) {
+            "SELECT f.id,f.parent_id,f.name,f.sort_order,m.stage,m.purpose FROM folders f LEFT JOIN folder_attributes m ON m.folder_id=f.id "
+            "ORDER BY f.parent_id IS NOT NULL,f.parent_id,f.sort_order,f.name COLLATE NOCASE"))) {
         setError(error, queryError(QStringLiteral("读取分组失败"), query));
         return {};
     }
-    while (query.next())
-        records.append(folderFromQuery(query));
+    while (query.next()) {
+        auto record=folderFromQuery(query);
+        record.metadata={query.value(4).isNull()?std::nullopt:stageFromKey(query.value(4).toString()),query.value(5).isNull()?std::nullopt:purposeFromKey(query.value(5).toString())};
+        records.append(record);
+    }
     return records;
 }
 
@@ -1389,7 +1569,7 @@ QList<TodoRecord> Database::listTodos(QString *error) const
 
     QSqlQuery query(database);
     query.prepare(QStringLiteral(
-        "SELECT t.id, t.text, t.done, t.due_at, t.sort_order, l.note_id, l.anchor, n.title FROM todos t "
+        "SELECT t.id, t.text, t.done, t.due_at, t.sort_order, l.note_id, l.anchor, n.title, n.folder_id FROM todos t "
         "LEFT JOIN todo_links l ON l.todo_id=t.id LEFT JOIN notes n ON n.id=l.note_id "
         "WHERE l.todo_id IS NULL OR (l.active=1 AND n.deleted_at IS NULL) "
         "ORDER BY t.done ASC, t.sort_order ASC, t.id ASC"));
@@ -1402,6 +1582,7 @@ QList<TodoRecord> Database::listTodos(QString *error) const
         todo.noteId = query.value(5).toLongLong();
         todo.anchor = query.value(6).toString();
         todo.noteTitle = query.value(7).toString();
+        todo.noteFolderId = query.value(8).toLongLong();
         records.append(todo);
     }
     return records;
@@ -1519,22 +1700,30 @@ bool Database::saveQuickNote(const QString &text, QString *error)
 
 bool Database::moveFolder(qint64 id, qint64 parentId, QString* error)
 {
+    return moveFolders({id}, parentId, error);
+}
+
+bool Database::moveFolders(const QList<qint64>& ids, qint64 parentId, QString* error)
+{
     clearError(error);
+    if (ids.isEmpty()) { setError(error, QStringLiteral("请选择要移动的目录。")); return false; }
     QSqlDatabase db = openedDatabase(connectionName_, error);
     if (!db.isValid() || !beginTransaction(db, error)) return false;
-    QSqlQuery cycle(db);
-    cycle.prepare(QStringLiteral("WITH RECURSIVE tree(id) AS (SELECT ? UNION SELECT f.id FROM folders f JOIN tree ON f.parent_id=tree.id) SELECT id FROM tree WHERE id=?"));
-    cycle.addBindValue(id); cycle.addBindValue(parentId);
-    if (!cycle.exec() || cycle.next()) {
-        setError(error, QStringLiteral("不能把目录移入自身或其子目录。")); db.rollback(); return false;
-    }
-    cycle.finish();
-    QSqlQuery query(db);
-    query.prepare(QStringLiteral("UPDATE folders SET parent_id=?, updated_at=? WHERE id=?"));
-    query.addBindValue(nullableId(parentId));
-    query.addBindValue(toStorageDateTime(QDateTime::currentDateTimeUtc())); query.addBindValue(id);
-    if (!query.exec() || query.numRowsAffected() != 1) {
-        setError(error, QStringLiteral("移动失败：目标不存在或存在同名目录。")); db.rollback(); return false;
+    for (const auto id : ids) {
+        QSqlQuery cycle(db);
+        cycle.prepare(QStringLiteral("WITH RECURSIVE tree(id) AS (SELECT ? UNION SELECT f.id FROM folders f JOIN tree ON f.parent_id=tree.id) SELECT id FROM tree WHERE id=?"));
+        cycle.addBindValue(id); cycle.addBindValue(parentId);
+        if (!cycle.exec() || cycle.next()) {
+            setError(error, QStringLiteral("不能把目录移入自身或其子目录。")); db.rollback(); return false;
+        }
+        cycle.finish();
+        QSqlQuery query(db);
+        query.prepare(QStringLiteral("UPDATE folders SET parent_id=?, updated_at=? WHERE id=?"));
+        query.addBindValue(nullableId(parentId));
+        query.addBindValue(toStorageDateTime(QDateTime::currentDateTimeUtc())); query.addBindValue(id);
+        if (!query.exec() || query.numRowsAffected() != 1) {
+            setError(error, QStringLiteral("移动失败：目标不存在或存在同名目录。")); db.rollback(); return false;
+        }
     }
     return commitTransaction(db, error);
 }
@@ -1575,20 +1764,28 @@ qint64 Database::importNote(const QString& sourcePath, const QByteArray& sourceH
 
 qint64 Database::linkNote(const QString& sourcePath, const QByteArray& sourceHash,
     const QString& sourceKind, const QString& title, const QString& html,
-    const QString& plainText, qint64 folderId, bool* skipped, QString* error,const QByteArray* sourceBytes)
+    const QString& plainText, qint64 folderId, bool* skipped, QString* error,const QByteArray* sourceBytes,
+    const QString& libraryScope, LinkedNoteChange* change)
 {
     clearError(error);
+    if(change)*change={};
     if (skipped) *skipped = false;
     QSqlDatabase db = openedDatabase(connectionName_, error);
     if (!db.isValid() || !beginTransaction(db, error)) return 0;
+    if (!libraryScope.isEmpty()&&!MemoryLibraryStore(*this).registrationAllowed(libraryScope,folderId)) {
+        setError(error,QStringLiteral("资料库共享或目标组范围已变化，未写入文档。")); db.rollback(); return 0;
+    }
     QSqlQuery existing(db);
-    existing.prepare(QStringLiteral("SELECT s.note_id,s.source_hash,n.deleted_at FROM linked_sources s JOIN notes n ON n.id=s.note_id WHERE s.source_path=?"));
+    existing.prepare(QStringLiteral("SELECT s.note_id,s.source_hash,n.deleted_at,n.folder_id FROM linked_sources s JOIN notes n ON n.id=s.note_id WHERE s.source_path=?"));
     existing.addBindValue(sourcePath);
     if (!existing.exec()) { setError(error, existing.lastError().text()); db.rollback(); return 0; }
     if (existing.next()) {
         const qint64 id = existing.value(0).toLongLong();
         const QByteArray previousHash = existing.value(1).toByteArray();
         const bool deleted=!existing.value(2).isNull();
+        if (!libraryScope.isEmpty()&&(!MemoryLibraryStore(*this).contains(libraryScope,id)||existing.value(3).toLongLong()!=folderId)) {
+            setError(error,QStringLiteral("已有文档已移出本次导入组或已删除，未覆盖。")); db.rollback(); return 0;
+        }
         existing.finish();
         if (deleted) {
             db.rollback(); if (skipped) *skipped = true; return id;
@@ -1597,7 +1794,8 @@ qint64 Database::linkNote(const QString& sourcePath, const QByteArray& sourceHas
             if(sourceBytes && !WorkspaceStore(*this).cacheSource(id,*sourceBytes,error)){db.rollback();return 0;}
             if(!commitTransaction(db,error))return 0;if(skipped)*skipped=true;return id;
         }
-        if(!WorkspaceStore(*this).capture(id,QStringLiteral("外部更新前"),error)){db.rollback();return 0;}
+        if(change)change->kind=DocumentChangeKind::Updated;
+        if(!WorkspaceStore(*this).capture(id,QStringLiteral("外部更新前"),error,false,{},change?&change->beforeVersion:nullptr)){db.rollback();return 0;}
         QSqlQuery update(db);
         update.prepare(QStringLiteral(
             "UPDATE notes SET html=?, plain_text=?, excerpt=?, content_hash=?, "
@@ -1614,7 +1812,7 @@ qint64 Database::linkNote(const QString& sourcePath, const QByteArray& sourceHas
         source.addBindValue(toStorageDateTime(QDateTime::currentDateTimeUtc())); source.addBindValue(sourcePath);
         if (!source.exec()) { setError(error, source.lastError().text()); db.rollback(); return 0; }
         if(sourceBytes && !WorkspaceStore(*this).cacheSource(id,*sourceBytes,error)){db.rollback();return 0;}
-        if(!WorkspaceStore(*this).capture(id,QStringLiteral("外部同步"),error)){db.rollback();return 0;}
+        if(!WorkspaceStore(*this).capture(id,QStringLiteral("外部同步"),error,false,{},change?&change->afterVersion:nullptr)){db.rollback();return 0;}
         return commitTransaction(db, error) ? id : 0;
     }
     existing.finish();
@@ -1635,7 +1833,51 @@ qint64 Database::linkNote(const QString& sourcePath, const QByteArray& sourceHas
     source.addBindValue(id); source.addBindValue(now);
     if (!source.exec()) { setError(error, source.lastError().text()); db.rollback(); return 0; }
     if(sourceBytes && !WorkspaceStore(*this).cacheSource(id,*sourceBytes,error)){db.rollback();return 0;}
+    if(change&&!WorkspaceStore(*this).capture(id,QStringLiteral("目录刷新新增"),error,false,{},&change->afterVersion)){db.rollback();return 0;}
     return commitTransaction(db, error) ? id : 0;
+}
+
+QList<LinkedSourceRecord> Database::linkedSourcesUnder(const QString& directory, QString* error) const
+{
+    clearError(error);
+    const auto root=QDir::cleanPath(QDir::fromNativeSeparators(directory));
+    if(!QDir::isAbsolutePath(root)){setError(error,QStringLiteral("刷新来源必须是绝对目录。"));return {};}
+    const auto prefix=root.endsWith('/')?root:root+'/';
+    QSqlQuery query(QSqlDatabase::database(connectionName_));
+    query.prepare("SELECT s.note_id,s.source_path,s.source_kind,s.source_hash,s.linked_at "
+        "FROM linked_sources s JOIN notes n ON n.id=s.note_id WHERE n.deleted_at IS NULL "
+        "AND (s.source_path=? COLLATE NOCASE OR substr(s.source_path,1,length(?))=? COLLATE NOCASE)");
+    query.addBindValue(root);query.addBindValue(prefix);query.addBindValue(prefix);
+    if(!query.exec()){setError(error,query.lastError().text());return {};}
+    QList<LinkedSourceRecord> result;
+    while(query.next())result.append({query.value(0).toLongLong(),query.value(1).toString(),query.value(2).toString(),
+        query.value(3).toByteArray(),fromStorageDateTime(query.value(4))});
+    return result;
+}
+
+bool Database::relinkReadOnlyFile(const LinkedSourceRecord& source,const QByteArray& expectedContentHash,
+    const QString& html,const QString& plainText,QString* error)
+{
+    clearError(error);
+    const auto old=linkedSource(source.noteId,error);
+    if(!old||old->sourceKind!="pdf"||source.sourceKind!="pdf"||!QDir::isAbsolutePath(source.sourcePath)||source.sourceHash.size()!=32){
+        setError(error,QStringLiteral("只读文件关联参数无效，未修改。"));return false;}
+    auto db=openedDatabase(connectionName_,error);
+    if(!db.isValid()||!beginTransaction(db,error))return false;
+    WorkspaceStore store(*this);
+    if(!store.capture(source.noteId,QStringLiteral("只读文件重新关联前"),error)){db.rollback();return false;}
+    QSqlQuery query(db);
+    query.prepare("UPDATE notes SET html=?,plain_text=?,excerpt=?,content_hash=?,body_revision=body_revision+1,updated_at=? "
+        "WHERE id=? AND deleted_at IS NULL AND content_hash=?");
+    query.addBindValue(html);query.addBindValue(plainText);query.addBindValue(noteExcerpt(plainText));query.addBindValue(contentHash(html));
+    query.addBindValue(toStorageDateTime(QDateTime::currentDateTimeUtc()));query.addBindValue(source.noteId);query.addBindValue(expectedContentHash);
+    if(!query.exec()||query.numRowsAffected()!=1){setError(error,QStringLiteral("资料已变化，未覆盖新的关联。"));db.rollback();return false;}
+    query.prepare("UPDATE linked_sources SET source_path=?,source_kind=?,source_hash=?,linked_at=? WHERE note_id=? AND source_kind='pdf' AND source_path=?");
+    query.addBindValue(source.sourcePath);query.addBindValue(source.sourceKind);query.addBindValue(source.sourceHash);
+    query.addBindValue(toStorageDateTime(QDateTime::currentDateTimeUtc()));query.addBindValue(source.noteId);query.addBindValue(old->sourcePath);
+    if(!query.exec()||query.numRowsAffected()!=1){setError(error,query.lastError().text());db.rollback();return false;}
+    if(!store.capture(source.noteId,QStringLiteral("只读文件重新关联"),error)){db.rollback();return false;}
+    return commitTransaction(db,error);
 }
 
 QString Database::noteSourcePath(qint64 noteId) const
@@ -1749,16 +1991,25 @@ qint64 Database::ensureImportedFolder(const QString& sourcePath, const QString& 
 }
 
 qint64 Database::ensureLinkedFolder(const QString& sourcePath, const QString& name,
-    qint64 parentId, QString* error)
+    qint64 parentId, QString* error, const QString& libraryScope)
 {
     clearError(error);
     QSqlDatabase db = openedDatabase(connectionName_, error);
     if (!db.isValid() || !beginTransaction(db, error)) return 0;
+    if (!libraryScope.isEmpty()&&!MemoryLibraryStore(*this).registrationAllowed(libraryScope,parentId)) {
+        setError(error,QStringLiteral("资料库共享或父组范围已变化，未创建目录。")); db.rollback(); return 0;
+    }
     QSqlQuery known(db);
-    known.prepare(QStringLiteral("SELECT folder_id FROM linked_folders WHERE source_path=?"));
+    known.prepare(QStringLiteral("SELECT l.folder_id,COALESCE(f.parent_id,0) FROM linked_folders l JOIN folders f ON f.id=l.folder_id WHERE l.source_path=?"));
     known.addBindValue(sourcePath);
     if (!known.exec()) { setError(error, known.lastError().text()); db.rollback(); return 0; }
-    if (known.next()) { const qint64 id = known.value(0).toLongLong(); db.rollback(); return id; }
+    if (known.next()) {
+        const qint64 id = known.value(0).toLongLong();
+        const bool permitted=libraryScope.isEmpty()||(MemoryLibraryStore(*this).containsFolder(libraryScope,id)&&known.value(1).toLongLong()==parentId);
+        db.rollback();
+        if (!permitted) { setError(error,QStringLiteral("已有目录已移出本次父组，未移动或覆盖。")); return 0; }
+        return id;
+    }
     known.finish();
     QSqlQuery existing(db);
     existing.prepare(QStringLiteral("SELECT id FROM folders WHERE COALESCE(parent_id,0)=? AND name=? COLLATE NOCASE"));

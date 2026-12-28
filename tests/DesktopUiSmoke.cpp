@@ -42,6 +42,15 @@
 
 bool runDocumentWorkflowTests(Database& database, MainWindow& window, const QString& outputDirectory);
 bool runWorkspaceUiTests(Database& database, MainWindow& window, const QString& outputDirectory);
+bool runCatalogUiTests(Database& database, MainWindow& window, const QString& outputDirectory);
+bool runStyleWorkspaceNativeTests(Database& database, const QString& outputDirectory);
+bool runReadingTests(const QString& outputDirectory);
+#if NOCTURNE_ENABLE_REVIEW_TARGETS
+bool runReviewWorkflowTests(Database&,MainWindow&,const QString&);
+#endif
+bool runRuntimePerformanceTests(Database&, MainWindow&, const QString&);
+bool runLightweightWorkflow(Database&, const QString&);
+bool runAppearanceTests(Database&, const QString&);
 
 namespace {
 
@@ -64,6 +73,132 @@ void settle(int milliseconds)
     loop.exec();
 }
 
+#ifdef Q_OS_WIN
+class HiddenShortcutDialog final : public QObject {
+    bool eventFilter(QObject* object, QEvent* event) override
+    {
+        if (event->type() == QEvent::Polish && object->objectName() == "hotkeyDialog") {
+            if (auto* dialog = qobject_cast<QDialog*>(object))
+                dialog->setAttribute(Qt::WA_DontShowOnScreen);
+        }
+        return false;
+    }
+};
+
+bool verifyShortcutConflict(MainWindow* mainWindow, const QString& outputDirectory, QString& reboundHotkeyPortable)
+{
+    bool ok = true;
+    QSettings shortcutSettings;
+    auto* hotkeyAction = mainWindow->findChild<QAction*>("hotkeySettingsAction");
+    auto* stickyButton = mainWindow->findChild<QPushButton*>("secondaryButton");
+    if (!hotkeyAction || !stickyButton) return false;
+    QWidget blockerWindow;
+    blockerWindow.setObjectName(QStringLiteral("hotkeyConflictOwner"));
+    blockerWindow.winId();
+    std::unique_ptr<GlobalHotkey> conflictOwner;
+    QKeySequence conflictSequence;
+    for (int functionKey = 13; functionKey <= 24 && !conflictOwner; ++functionKey) {
+        const QKeySequence candidate(
+            QStringLiteral("Ctrl+Alt+Shift+F%1").arg(functionKey),
+            QKeySequence::PortableText);
+        auto probe = std::make_unique<GlobalHotkey>(
+            blockerWindow.winId(), candidate, [] {});
+        if (probe->isRegistered()) {
+            conflictSequence = candidate;
+            conflictOwner = std::move(probe);
+        }
+    }
+    ok &= check(conflictOwner != nullptr,
+                "test reserves a deterministic hotkey conflict candidate");
+
+    bool hotkeyDialogInspected = false;
+    bool conflictReported = false;
+    bool oldSettingPreserved = false;
+    bool hotkeyScreenshotSaved = false;
+    const QString previousSetting = shortcutSettings.value(
+        GlobalHotkey::settingsKey()).toString();
+    if (hotkeyAction && conflictOwner) {
+        QTimer::singleShot(60, mainWindow, [&] {
+            QDialog* dialog = mainWindow->findChild<QDialog*>(
+                QStringLiteral("hotkeyDialog"));
+            if (!dialog)
+                return;
+            auto* sequenceEdit = dialog->findChild<QKeySequenceEdit*>(
+                QStringLiteral("hotkeySequenceEdit"));
+            auto* validationLabel = dialog->findChild<QLabel*>(
+                QStringLiteral("hotkeyValidationLabel"));
+            auto* applyButton = dialog->findChild<QPushButton*>(
+                QStringLiteral("hotkeyApplyButton"));
+            hotkeyDialogInspected = sequenceEdit && validationLabel && applyButton;
+            if (!hotkeyDialogInspected) {
+                dialog->reject();
+                return;
+            }
+
+            sequenceEdit->setKeySequence(conflictSequence);
+            applyButton->click();
+            conflictReported = dialog->isVisible()
+                && validationLabel->text().contains(QStringLiteral("占用"));
+            QSettings checkSettings;
+            oldSettingPreserved = checkSettings.value(
+                GlobalHotkey::settingsKey()).toString() == previousSetting;
+            hotkeyScreenshotSaved = dialog->grab().save(
+                QDir(outputDirectory).filePath(
+                    QStringLiteral("Nocturne-v016-hotkey-conflict.png")));
+
+            conflictOwner.reset();
+            applyButton->click();
+            if (dialog->isVisible())
+                dialog->reject();
+        });
+        hotkeyAction->trigger();
+        pumpEvents();
+
+        QSettings appliedSettings;
+        const QString expected = GlobalHotkey::portableText(conflictSequence);
+        const QString applied = appliedSettings.value(
+            GlobalHotkey::settingsKey()).toString();
+        reboundHotkeyPortable = applied;
+        auto* trayStickyAction = mainWindow->findChild<QAction*>(
+            QStringLiteral("trayStickyAction"));
+        ok &= check(hotkeyDialogInspected && conflictReported,
+                    "occupied hotkey is reported without closing the settings dialog");
+        ok &= check(oldSettingPreserved,
+                    "occupied hotkey leaves the persisted setting unchanged");
+        ok &= check(hotkeyScreenshotSaved,
+                    "hotkey conflict dialog screenshot saves for visual review");
+        ok &= check(applied == expected,
+                    "same hotkey persists after the conflicting owner releases it");
+        const bool trayLabelUpdated = !QSystemTrayIcon::isSystemTrayAvailable()
+            || (trayStickyAction
+                && trayStickyAction->text().contains(
+                    GlobalHotkey::displayText(conflictSequence)));
+        ok &= check(stickyButton
+                        && stickyButton->toolTip().contains(
+                            GlobalHotkey::displayText(conflictSequence))
+                        && trayLabelUpdated,
+                    "successful rebind updates main and tray shortcut labels");
+    }
+    return ok;
+}
+
+bool verifyPersistedShortcut(Database* database, const QString& reboundHotkeyPortable)
+{
+    if (!reboundHotkeyPortable.isEmpty()) {
+        auto restartedWindow = std::make_unique<MainWindow>(database);
+        auto* restartedStickyButton = restartedWindow->findChild<QPushButton*>(
+            QStringLiteral("secondaryButton"));
+        const QKeySequence persistedSequence(reboundHotkeyPortable,
+                                             QKeySequence::PortableText);
+        return check(restartedStickyButton
+                        && restartedStickyButton->toolTip().contains(
+                            GlobalHotkey::displayText(persistedSequence)),
+                    "persisted global hotkey loads into a recreated main window");
+    }
+    return true;
+}
+#endif
+
 } // namespace
 
 int main(int argc, char* argv[])
@@ -82,10 +217,19 @@ int main(int argc, char* argv[])
         GlobalHotkey::portableText(GlobalHotkey::defaultSequence()));
     shortcutSettings.sync();
 
+    const bool styleWorkspaceOnly = app.arguments().contains("--style-workspace-only");
+    const bool readingOnly=app.arguments().contains("--reading-only");
+    const bool reviewOnly=app.arguments().contains("--review-workflow-only");
+    const bool performanceOnly=app.arguments().contains("--performance-only");
+    const bool lightweightOnly=app.arguments().contains("--lightweight-only");
+    const bool catalogOnly=app.arguments().contains("--catalog-only");
+    const bool workspaceOnly = app.arguments().contains("--workspace-only");
+    const bool desktopOnly = app.arguments().contains("--desktop-only");
     const QString outputDirectory = argc > 1
-        ? QDir::cleanPath(QString::fromLocal8Bit(argv[1]))
+        ? QDir::cleanPath(app.arguments().value(app.arguments().value(1).startsWith("--") ? 2 : 1))
         : QDir::current().filePath(QStringLiteral("ui-smoke"));
     bool ok = check(QDir().mkpath(outputDirectory), "UI screenshot directory creates");
+    if(readingOnly){NocturneUi::applyPalette();app.setStyleSheet(NocturneUi::styleSheet());return runReadingTests(outputDirectory)?0:1;}
     QString validationError;
     ok &= check(!GlobalHotkey::validate(
                     QKeySequence(QStringLiteral("N"), QKeySequence::PortableText),
@@ -105,6 +249,78 @@ int main(int argc, char* argv[])
         return 1;
     }
     const QString dataDirectory = database->dataDirectory();
+    if (app.arguments().contains("--appearance-only")) {
+        ok = runAppearanceTests(*database, outputDirectory) && ok;
+        database.reset();
+        QDir(dataDirectory).removeRecursively();
+        return ok ? 0 : 1;
+    }
+#ifdef Q_OS_WIN
+    if (app.arguments().contains("--hotkey-only")) {
+        if (app.platformName() != "windows") return 1;
+        HiddenShortcutDialog hideDialog;
+        app.installEventFilter(&hideDialog);
+        QString rebound;
+        {
+            MainWindow window(database.get());
+            window.setProperty("suppressTrayNotifications", true);
+            ok &= verifyShortcutConflict(&window, outputDirectory, rebound);
+        }
+        ok &= !rebound.isEmpty() && verifyPersistedShortcut(database.get(), rebound);
+        app.removeEventFilter(&hideDialog);
+        database.reset();
+        QDir(dataDirectory).removeRecursively();
+        std::cerr << (ok ? "PASS" : "FAIL") << ": Win32 hotkey conflict and persisted binding\n";
+        return ok ? 0 : 1;
+    }
+#endif
+    if (workspaceOnly) {
+        auto window = std::make_unique<MainWindow>(database.get());
+        window->setProperty("suppressTrayNotifications", true);
+        window->resize(1440, 900);
+        window->show();
+        pumpEvents();
+        ok &= runWorkspaceUiTests(*database, *window, outputDirectory);
+        window.reset();
+        database.reset();
+        QDir(dataDirectory).removeRecursively();
+        return ok ? 0 : 1;
+    }
+    if (lightweightOnly) {
+        ok = runLightweightWorkflow(*database, outputDirectory) && ok;
+        database.reset();
+        QDir(dataDirectory).removeRecursively();
+        return ok ? 0 : 1;
+    }
+    if(catalogOnly){
+        QSettings().setValue("appearance/theme","starsea");
+        NocturneUi::setTheme("starsea");NocturneUi::applyPalette();app.setStyleSheet(NocturneUi::styleSheet());
+        auto window=std::make_unique<MainWindow>(database.get());window->setProperty("suppressTrayNotifications",true);window->resize(1380,880);window->show();pumpEvents();ok=runCatalogUiTests(*database,*window,outputDirectory);
+        window.reset();database.reset();QDir(dataDirectory).removeRecursively();return ok?0:1;
+    }
+    if(performanceOnly){
+        auto window=std::make_unique<MainWindow>(database.get());window->setProperty("suppressTrayNotifications",true);
+        window->show();pumpEvents();ok=runRuntimePerformanceTests(*database,*window,outputDirectory);
+        window.reset();database.reset();QDir(dataDirectory).removeRecursively();return ok?0:1;
+    }
+    if(reviewOnly){
+#if NOCTURNE_ENABLE_REVIEW_TARGETS
+        NocturneUi::setTheme("starsea");NocturneUi::applyPalette();app.setStyleSheet(NocturneUi::styleSheet());
+        auto window=std::make_unique<MainWindow>(database.get());window->setProperty("suppressTrayNotifications",true);
+        window->resize(1366,768);window->show();pumpEvents();
+        ok=runReviewWorkflowTests(*database,*window,outputDirectory);
+        window.reset();database.reset();QDir(dataDirectory).removeRecursively();return ok?0:1;
+#else
+        std::cerr<<"DEV-038 review UI is paused in this build.\n";return 2;
+#endif
+    }
+
+    if (styleWorkspaceOnly) {
+        ok &= runStyleWorkspaceNativeTests(*database, outputDirectory);
+        database.reset();
+        QDir(dataDirectory).removeRecursively();
+        return ok ? 0 : 1;
+    }
 
     // Editorial fixtures live only in the UUID-scoped test database.
     const qint64 journalFolder = database->createFolder(QStringLiteral("随手记"), &error);
@@ -168,7 +384,7 @@ int main(int argc, char* argv[])
     editor->setTextCursor(cursor);
     const QString authoredHtml = editor->toHtml();
     const QString selectedText = cursor.selectedText();
-    for (const QString& id : {QStringLiteral("harbor"), QStringLiteral("moonlight"), QStringLiteral("night")}) {
+    for (const QString& id : {QStringLiteral("starsea"), QStringLiteral("harbor"), QStringLiteral("moonlight"), QStringLiteral("night")}) {
         auto* themeAction = mainWindow->findChild<QAction*>(QStringLiteral("theme_%1").arg(id));
         ok &= check(themeAction != nullptr, "theme action exists");
         if (themeAction) themeAction->trigger();
@@ -194,7 +410,7 @@ int main(int argc, char* argv[])
                 "legacy colors are readable without rewriting their saved color");
     editor->setHtml(beforeContrast);
     settle(750);
-    for (const QString& id : {QStringLiteral("harbor"), QStringLiteral("moonlight"), QStringLiteral("night")}) {
+    for (const QString& id : {QStringLiteral("starsea"), QStringLiteral("harbor"), QStringLiteral("moonlight"), QStringLiteral("night")}) {
         mainWindow->findChild<QAction*>(QStringLiteral("theme_%1").arg(id))->trigger();
         capture(QStringLiteral("Nocturne-redesign-%1.png").arg(id), mainWindow.get());
     }
@@ -202,8 +418,14 @@ int main(int argc, char* argv[])
     focus->click(); pumpEvents();
     ok &= check(!navigation->isVisible() && !todoPane->isVisible() && !formatBar->isVisible()
                 && editor->isVisible(), "focus mode expands the writing surface");
+    auto* exitFocus = mainWindow->findChild<QToolButton*>("footerFocusButton");
+    ok &= check(exitFocus && exitFocus->isVisible()
+                && !mainWindow->findChild<QWidget*>("toolRail")->isVisible()
+                && !mainWindow->findChild<QWidget*>("documentHeader")->isVisible(),
+                "focus mode keeps an exit while removing the toolbar and header");
     capture(QStringLiteral("Nocturne-redesign-focus.png"), mainWindow.get());
-    focus->click(); pumpEvents();
+    if (exitFocus) exitFocus->click();
+    pumpEvents();
     ok &= check(navigation->isVisible() && todoPane->isVisible() && editor->toHtml() == savedBeforeFocus,
                 "leaving focus restores panels without content changes");
     mainWindow->resize(960, 680); pumpEvents();
@@ -256,6 +478,15 @@ int main(int argc, char* argv[])
         for (const auto& todo : database->listTodos())
             if (todo.text == QStringLiteral("通过界面添加的待办")) done = todo.done;
         ok &= check(done, "clicking custom todo delegate persists completion");
+    }
+    if (todoList->count() && noteList->count() >= 2 && !savedNotes.isEmpty()) {
+        const int active = noteList->rowForNote(savedNotes.first().id);
+        todoList->setCurrentRow(0);
+        const QPersistentModelIndex task(todoList->currentIndex());
+        noteList->setCurrentRow(active == 0 ? 1 : 0);
+        ok &= check(task.isValid() && todoList->currentIndex() == task,
+                    "switching notes keeps the selected task and the existing task model");
+        noteList->setCurrentRow(active);
     }
 
     // App-owned dialogs: close means cancel; input, color, file selection are themed.
@@ -484,93 +715,7 @@ int main(int argc, char* argv[])
 #ifdef Q_OS_WIN
     QString reboundHotkeyPortable;
     if (QApplication::platformName() == QStringLiteral("windows")) {
-    QWidget blockerWindow;
-    blockerWindow.setObjectName(QStringLiteral("hotkeyConflictOwner"));
-    blockerWindow.winId();
-    std::unique_ptr<GlobalHotkey> conflictOwner;
-    QKeySequence conflictSequence;
-    for (int functionKey = 13; functionKey <= 24 && !conflictOwner; ++functionKey) {
-        const QKeySequence candidate(
-            QStringLiteral("Ctrl+Alt+Shift+F%1").arg(functionKey),
-            QKeySequence::PortableText);
-        auto probe = std::make_unique<GlobalHotkey>(
-            blockerWindow.winId(), candidate, [] {});
-        if (probe->isRegistered()) {
-            conflictSequence = candidate;
-            conflictOwner = std::move(probe);
-        }
-    }
-    ok &= check(conflictOwner != nullptr,
-                "test reserves a deterministic hotkey conflict candidate");
-
-    bool hotkeyDialogInspected = false;
-    bool conflictReported = false;
-    bool oldSettingPreserved = false;
-    bool hotkeyScreenshotSaved = false;
-    const QString previousSetting = shortcutSettings.value(
-        GlobalHotkey::settingsKey()).toString();
-    if (hotkeyAction && conflictOwner) {
-        QTimer::singleShot(60, &app, [&] {
-            QDialog* dialog = mainWindow->findChild<QDialog*>(
-                QStringLiteral("hotkeyDialog"));
-            if (!dialog)
-                return;
-            auto* sequenceEdit = dialog->findChild<QKeySequenceEdit*>(
-                QStringLiteral("hotkeySequenceEdit"));
-            auto* validationLabel = dialog->findChild<QLabel*>(
-                QStringLiteral("hotkeyValidationLabel"));
-            auto* applyButton = dialog->findChild<QPushButton*>(
-                QStringLiteral("hotkeyApplyButton"));
-            hotkeyDialogInspected = sequenceEdit && validationLabel && applyButton;
-            if (!hotkeyDialogInspected) {
-                dialog->reject();
-                return;
-            }
-
-            sequenceEdit->setKeySequence(conflictSequence);
-            applyButton->click();
-            conflictReported = dialog->isVisible()
-                && validationLabel->text().contains(QStringLiteral("占用"));
-            QSettings checkSettings;
-            oldSettingPreserved = checkSettings.value(
-                GlobalHotkey::settingsKey()).toString() == previousSetting;
-            hotkeyScreenshotSaved = dialog->grab().save(
-                QDir(outputDirectory).filePath(
-                    QStringLiteral("Nocturne-v016-hotkey-conflict.png")));
-
-            conflictOwner.reset();
-            applyButton->click();
-            if (dialog->isVisible())
-                dialog->reject();
-        });
-        hotkeyAction->trigger();
-        pumpEvents();
-
-        QSettings appliedSettings;
-        const QString expected = GlobalHotkey::portableText(conflictSequence);
-        const QString applied = appliedSettings.value(
-            GlobalHotkey::settingsKey()).toString();
-        reboundHotkeyPortable = applied;
-        auto* trayStickyAction = mainWindow->findChild<QAction*>(
-            QStringLiteral("trayStickyAction"));
-        ok &= check(hotkeyDialogInspected && conflictReported,
-                    "occupied hotkey is reported without closing the settings dialog");
-        ok &= check(oldSettingPreserved,
-                    "occupied hotkey leaves the persisted setting unchanged");
-        ok &= check(hotkeyScreenshotSaved,
-                    "hotkey conflict dialog screenshot saves for visual review");
-        ok &= check(applied == expected,
-                    "same hotkey persists after the conflicting owner releases it");
-        const bool trayLabelUpdated = !QSystemTrayIcon::isSystemTrayAvailable()
-            || (trayStickyAction
-                && trayStickyAction->text().contains(
-                    GlobalHotkey::displayText(conflictSequence)));
-        ok &= check(stickyButton
-                        && stickyButton->toolTip().contains(
-                            GlobalHotkey::displayText(conflictSequence))
-                        && trayLabelUpdated,
-                    "successful rebind updates main and tray shortcut labels");
-    }
+        ok &= verifyShortcutConflict(mainWindow.get(), outputDirectory, reboundHotkeyPortable);
     } else {
         std::cout << "SKIP: Win32 global hotkey conflict requires the windows platform (offscreen UI tests remain enabled)\n";
     }
@@ -640,22 +785,12 @@ int main(int argc, char* argv[])
     }
 
     ok &= runDocumentWorkflowTests(*database, *mainWindow, outputDirectory);
-    ok &= runWorkspaceUiTests(*database, *mainWindow, outputDirectory);
+    if (!desktopOnly)
+        ok &= runWorkspaceUiTests(*database, *mainWindow, outputDirectory);
     mainWindow.reset();
 
 #ifdef Q_OS_WIN
-    if (!reboundHotkeyPortable.isEmpty()) {
-        auto restartedWindow = std::make_unique<MainWindow>(database.get());
-        auto* restartedStickyButton = restartedWindow->findChild<QPushButton*>(
-            QStringLiteral("secondaryButton"));
-        const QKeySequence persistedSequence(reboundHotkeyPortable,
-                                             QKeySequence::PortableText);
-        ok &= check(restartedStickyButton
-                        && restartedStickyButton->toolTip().contains(
-                            GlobalHotkey::displayText(persistedSequence)),
-                    "persisted global hotkey loads into a recreated main window");
-        restartedWindow.reset();
-    }
+    ok &= verifyPersistedShortcut(database.get(), reboundHotkeyPortable);
 #endif
 
     database.reset();

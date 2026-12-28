@@ -10,6 +10,7 @@
 #include <QHBoxLayout>
 #include <QLabel>
 #include <QPushButton>
+#include <QRadioButton>
 #include <QRegularExpression>
 #include <QToolButton>
 #include <QStyle>
@@ -37,8 +38,7 @@ QWidget* addChrome(QDialog* dialog, QWidget* body)
     auto* row = new QHBoxLayout(header);
     row->setContentsMargins(16, 0, 8, 0);
     row->setSpacing(10);
-    auto* logo = new QLabel(header);
-    logo->setPixmap(NocturneBrand::appIcon().pixmap(26, 26));
+    auto* logo = new MoonLogo(header,26);
     row->addWidget(logo);
     auto* title = new QLabel(dialog->windowTitle(), header);
     title->setObjectName(QStringLiteral("dialogCaption"));
@@ -162,6 +162,42 @@ bool NocturneDialog::nativeEvent(const QByteArray& type, void* message, qintptr*
 }
 
 namespace NocturneDialogs {
+std::optional<StorageMode> chooseStorage(QWidget* parent, const QString& subject)
+{
+    NocturneDialog dialog(parent);
+    dialog.setObjectName("storageChoiceDialog");
+    dialog.setWindowTitle(QStringLiteral("保存位置 · 夜航"));
+    dialog.resize(560, 410);
+    auto* layout = new QVBoxLayout(dialog.body());
+    layout->setContentsMargins(28, 24, 28, 24);
+    layout->setSpacing(16);
+    heading(QStringLiteral("如何保存%1？").arg(subject), dialog.body(), layout);
+    auto* managed = new QRadioButton(QStringLiteral("保存副本到夜航（推荐）"));
+    managed->setObjectName("managedStorageChoice");
+    managed->setChecked(true);
+    layout->addWidget(managed);
+    auto* managedHint = new QLabel(QStringLiteral("原件保留。今后查看、编辑夜航保存的副本，源目录清理后仍可使用，并随资料备份。"));
+    managedHint->setWordWrap(true);
+    managedHint->setObjectName("dialogMessage");
+    layout->addWidget(managedHint);
+    auto* linked = new QRadioButton(QStringLiteral("继续关联原目录"));
+    linked->setObjectName("linkedStorageChoice");
+    layout->addWidget(linked);
+    auto* linkedHint = new QLabel(QStringLiteral("不复制文件。文档编辑写回原位置，清理或移动源文件会使关联失效；外部文件不随夜航备份。"));
+    linkedHint->setWordWrap(true);
+    linkedHint->setObjectName("dialogMessage");
+    layout->addWidget(linkedHint);
+    auto* buttons = new QDialogButtonBox(QDialogButtonBox::Ok | QDialogButtonBox::Cancel);
+    buttons->button(QDialogButtonBox::Ok)->setText(QStringLiteral("继续"));
+    buttons->button(QDialogButtonBox::Ok)->setObjectName("confirmStorageChoice");
+    markPrimary(buttons->button(QDialogButtonBox::Ok));
+    buttons->button(QDialogButtonBox::Cancel)->setText(QStringLiteral("取消"));
+    layout->addWidget(buttons);
+    QObject::connect(buttons, &QDialogButtonBox::accepted, &dialog, &QDialog::accept);
+    QObject::connect(buttons, &QDialogButtonBox::rejected, &dialog, &QDialog::reject);
+    if (dialog.exec() != QDialog::Accepted) return std::nullopt;
+    return managed->isChecked() ? StorageMode::Managed : StorageMode::Linked;
+}
 QString getExistingDirectory(QWidget* parent, const QString& title)
 {
     QFileDialog dialog(parent, title);

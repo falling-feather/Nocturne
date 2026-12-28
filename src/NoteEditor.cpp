@@ -1,4 +1,5 @@
 #include "NoteEditor.h"
+#include "DataLocation.h"
 #include "NocturneStyle.h"
 #include "NocturneDialogs.h"
 #include "MathSupport.h"
@@ -6,6 +7,7 @@
 #include <QCheckBox>
 #include <QAbstractTextDocumentLayout>
 #include <QPainter>
+#include <QPaintEvent>
 #include <QTextTable>
 #include <QTextImageFormat>
 #include <QFormLayout>
@@ -22,6 +24,7 @@
 
 #include <QFileInfo>
 #include <QImageReader>
+#include <QImageIOHandler>
 #include <QMimeData>
 #include <QPixmap>
 #include <QTextDocument>
@@ -94,6 +97,34 @@ bool isImageFile(const QString& path)
 }
 
 const QString kManualImageSizeQuery = QStringLiteral("nocturne-size");
+
+// Keep just the original pixels. At 400% zoom a full scaled pixmap would
+// allocate sixteen times as many pixels as the source.
+class ImageCanvas final : public QWidget
+{
+public:
+    explicit ImageCanvas(const QImage& image) : m_image(image)
+    {
+        setObjectName("imagePreviewCanvas");
+        setAttribute(Qt::WA_TransparentForMouseEvents);
+    }
+
+protected:
+    void paintEvent(QPaintEvent* event) override
+    {
+        if (width() <= 0 || height() <= 0) return;
+        const QRectF target(event->rect().adjusted(-1, -1, 1, 1).intersected(rect()));
+        const auto sx = qreal(m_image.width()) / width();
+        const auto sy = qreal(m_image.height()) / height();
+        QPainter painter(this);
+        painter.setRenderHint(QPainter::SmoothPixmapTransform);
+        painter.drawImage(target, m_image,
+            QRectF(target.x() * sx, target.y() * sy, target.width() * sx, target.height() * sy));
+    }
+
+private:
+    QImage m_image;
+};
 
 class ImagePreviewArea final : public QScrollArea
 {
@@ -181,7 +212,6 @@ QString markManualImageSize(const QString& name)
 NoteEditor::NoteEditor(QWidget* parent)
     : QTextEdit(parent)
 {
-    MathSupport::initialize();
     setAcceptRichText(true);
     setAcceptDrops(true);
     setUndoRedoEnabled(true);
@@ -195,26 +225,109 @@ NoteEditor::NoteEditor(QWidget* parent)
         "li { margin-top: 6px; margin-bottom: 6px; line-height: 150%; }"));
     m_contrastHighlighter = new ContrastHighlighter(document());
     document()->documentLayout()->registerHandler(QTextFormat::ImageObject, this);
-    document()->setResourceProvider([this](const QUrl& url) -> QVariant {
-        if (!url.isLocalFile())
-            return {};
-
-        QImageReader reader(url.toLocalFile());
-        reader.setAutoTransform(true);
-        const QSize sourceSize = reader.size();
-        // Keep enough source pixels for the editor's persisted zoom levels.
-        // The document layout, rather than the resource provider, controls the
-        // displayed size. Stored attachments are already bounded on import.
-        constexpr int maxDecodeSide = 4096;
-        const QSize decodeBounds(maxDecodeSide, maxDecodeSide);
-        if (sourceSize.isValid()
-            && (sourceSize.width() > decodeBounds.width()
-                || sourceSize.height() > decodeBounds.height())) {
-            reader.setScaledSize(sourceSize.scaled(decodeBounds, Qt::KeepAspectRatio));
+    connect(document(), &QTextDocument::contentsChanged, this, [this] {
+        if (document()->isEmpty()) {
+            m_imageSizes.clear();
+            m_inlineImages.clear();
         }
-        const QImage image = reader.read();
-        return image.isNull() ? QVariant() : QVariant::fromValue(image);
     });
+}
+
+namespace {
+// Layout only needs the image header. Keep enough pixels to cover the widest
+// writing column at 200% manual scale, capped for large/HiDPI displays.
+QSize inlineImageSize(QImageReader& reader, const QWidget* viewport)
+{
+    auto pixels = reader.size();
+    if (pixels.isEmpty()) return {};
+    const bool rotated = reader.transformation().testFlag(QImageIOHandler::TransformationRotate90);
+    if (rotated) pixels.transpose();
+    const int maxWidth = qMin(4096, qCeil(2 * qMax(940, viewport->width()) * viewport->devicePixelRatioF()));
+    if (pixels.width() > maxWidth || pixels.height() > 4096)
+        pixels = pixels.scaled(maxWidth, 4096, Qt::KeepAspectRatio).expandedTo(QSize(1, 1));
+    return pixels;
+}
+}
+
+QUrl NoteEditor::localImageUrl(const QUrl& name) const
+{
+    const auto url = name.isRelative() ? document()->baseUrl().resolved(name) : name;
+    if (!url.isLocalFile()) return {};
+    // Several displayed sizes or captions may refer to the same file.
+    return url.adjusted(QUrl::RemoveQuery | QUrl::RemoveFragment);
+}
+
+QSize NoteEditor::localImageSize(const QUrl& name)
+{
+    const auto url = localImageUrl(name);
+    if (url.isEmpty()) return {};
+    if (auto found = m_imageSizes.constFind(url); found != m_imageSizes.cend())
+        return found.value();
+    QImageReader reader(DataLocation::mapPath(url.toLocalFile()));
+    reader.setAutoTransform(true);
+    const auto size = inlineImageSize(reader, viewport());
+    if (!size.isEmpty()) m_imageSizes.insert(url, size);
+    return size;
+}
+
+void NoteEditor::cacheLocalImage(const QUrl& url, const QImage& image) const
+{
+    // One very large HiDPI image may occupy the budget alone. Re-decoding
+    // that image on every cursor blink is more expensive than retaining it.
+    constexpr qsizetype budget = 32 * 1024 * 1024;
+    const auto cost = image.sizeInBytes();
+    m_inlineImages.setMaxCost(qMax(budget, cost));
+    m_inlineImages.insert(url, new QImage(image), cost);
+    m_imageSizes.insert(url, image.size());
+}
+
+QImage NoteEditor::readLocalImage(const QUrl& url) const
+{
+    if (const auto* cached = m_inlineImages.object(url)) return *cached;
+    QImageReader reader(DataLocation::mapPath(url.toLocalFile()));
+    reader.setAutoTransform(true);
+    auto target = inlineImageSize(reader, viewport());
+    if (reader.transformation().testFlag(QImageIOHandler::TransformationRotate90))
+        target.transpose();
+    if (!target.isEmpty() && reader.size() != target)
+        reader.setScaledSize(target);
+    const auto image = reader.read();
+    if (!image.isNull()) cacheLocalImage(url, image);
+    return image;
+}
+
+QVariant NoteEditor::loadResource(int type, const QUrl& name)
+{
+    // Explicit Qt resource requests must also obey the inline decode limit.
+    if (type == QTextDocument::ImageResource) {
+        const auto url = localImageUrl(name);
+        if (!url.isEmpty()) {
+            const auto image = readLocalImage(url);
+            return image.isNull() ? QVariant() : QVariant::fromValue(image);
+        }
+    }
+    return QTextEdit::loadResource(type, name);
+}
+
+void NoteEditor::insertLocalImage(const QUrl& url, const QImage& image)
+{
+    if (!url.isLocalFile() || image.isNull()) return;
+    cacheLocalImage(localImageUrl(url), image);
+    const int availableWidth = std::max(260, viewport()->width() - 50);
+    const qreal scale = std::min<qreal>(1.0, qreal(availableWidth) / image.width());
+    QTextImageFormat format;
+    format.setName(url.toString());
+    format.setWidth(image.width() * scale);
+    format.setHeight(image.height() * scale);
+    QTextCursor cursor = textCursor();
+    if (!cursor.atBlockStart()) cursor.insertBlock();
+    cursor.insertImage(format);
+    auto block = cursor.blockFormat();
+    block.setLineHeight(0, QTextBlockFormat::SingleHeight);
+    cursor.setBlockFormat(block);
+    cursor.insertBlock(QTextBlockFormat(), QTextCharFormat());
+    setTextCursor(cursor);
+    setFocus();
 }
 
 void NoteEditor::refreshTheme()
@@ -806,6 +919,14 @@ QImage NoteEditor::imageResource(const QTextFormat& format) const
     if (MathSupport::isFormula(format.toImageFormat().name()))
         return MathSupport::render(MathSupport::formula(format.toImageFormat().name()), NocturneUi::theme().text).image;
     const QUrl imageUrl(format.toImageFormat().name());
+    // QTextDocument retains requested resources for the document's lifetime.
+    // Draw local files from our own bounded cache; leave embedded resources
+    // and fallbacks that have no on-disk representation to Qt.
+    const auto local = localImageUrl(imageUrl);
+    if (!local.isEmpty()) {
+        auto image = readLocalImage(local);
+        if (!image.isNull()) return image;
+    }
     QVariant value = document()->resource(QTextDocument::ImageResource, imageUrl);
     if (!value.isValid() && imageUrl.isLocalFile() && !imageUrl.query().isEmpty()) {
         QUrl plainUrl = imageUrl;
@@ -818,15 +939,18 @@ QImage NoteEditor::imageResource(const QTextFormat& format) const
 }
 QSizeF NoteEditor::intrinsicSize(QTextDocument*, int, const QTextFormat& format)
 {
-    const QImage image = imageResource(format);
-    if (image.isNull()) return QSizeF(48, 32);
     const auto img = format.toImageFormat();
     if (MathSupport::isFormula(img.name())) {
+        const QImage image = imageResource(format);
+        if (image.isNull()) return QSizeF(48, 32);
         QSizeF size = image.deviceIndependentSize();
         const qreal width = std::max(60, viewport()->width() - 24);
         if (size.width() > width) size *= width / size.width();
         return size;
     }
+    auto image = localImageSize(QUrl(img.name()));
+    if (image.isEmpty()) image = imageResource(format).size();
+    if (image.isEmpty()) return QSizeF(48, 32);
     const qreal available = std::max<qreal>(240, viewport()->width() - 24);
     const qreal naturalWidth = img.width() > 0 ? img.width() : qreal(image.width());
     const bool manualSize = hasManualImageSize(img);
@@ -854,6 +978,8 @@ void NoteEditor::resizeEvent(QResizeEvent* event)
 }
 void NoteEditor::setHtml(const QString& html)
 {
+    m_imageSizes.clear();
+    m_inlineImages.clear();
     QTextEdit::setHtml(MathSupport::normalizeHtml(html));
     MathSupport::renderDelimitedMath(*document());
     repairImageBlocks();
@@ -1132,7 +1258,7 @@ void NoteEditor::mouseDoubleClickEvent(QMouseEvent* event)
     const auto format = cursor.charFormat();
     QImage full;
     const QUrl url(format.toImageFormat().name());
-    if (url.isLocalFile()) { QImageReader reader(url.toLocalFile()); reader.setAutoTransform(true); full = reader.read(); }
+    if (url.isLocalFile()) { QImageReader reader(DataLocation::mapPath(url.toLocalFile())); reader.setAutoTransform(true); full = reader.read(); }
     if (full.isNull()) full = imageResource(format);
     if (full.isNull()) return;
     NocturneDialog dialog(this); dialog.setWindowTitle(QStringLiteral("图片预览"));
@@ -1146,15 +1272,16 @@ void NoteEditor::mouseDoubleClickEvent(QMouseEvent* event)
     controls->addWidget(fit); controls->addWidget(actual); controls->addWidget(minus); controls->addWidget(plus); controls->addStretch();
     layout->addLayout(controls);
     auto* scroll = new ImagePreviewArea(&dialog); scroll->setWidgetResizable(false);
-    auto* image = new QLabel; image->setAlignment(Qt::AlignCenter); scroll->setWidget(image); layout->addWidget(scroll, 1);
+    auto* image = new ImageCanvas(full);
+    scroll->setWidget(image);
+    layout->addWidget(scroll, 1);
     auto* description = new QLabel(format.stringProperty(QTextFormat::ImageAltText), &dialog);
     description->setTextFormat(Qt::PlainText); description->setWordWrap(true); description->setAlignment(Qt::AlignCenter);
     layout->addWidget(description); description->setVisible(!description->text().isEmpty());
     qreal zoom = 1;
     auto render = [&] {
-        const QSize size = full.size() * zoom;
-        image->setPixmap(QPixmap::fromImage(full.scaled(size, Qt::KeepAspectRatio, Qt::SmoothTransformation)));
-        image->resize(size);
+        image->resize((full.size() * zoom).expandedTo(QSize(1, 1)));
+        image->update();
     };
     auto zoomAt = [&](qreal factor, const QPoint& point) {
         const qreal oldZoom = zoom;

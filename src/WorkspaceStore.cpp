@@ -1,4 +1,5 @@
 #include "WorkspaceStore.h"
+#include "ManagedStorage.h"
 #include <QCryptographicHash>
 #include <QJsonDocument>
 #include <QJsonArray>
@@ -8,6 +9,7 @@
 #include <QSet>
 #include <QDir>
 #include <QUuid>
+#include <QUrl>
 #include <algorithm>
 
 namespace
@@ -167,20 +169,21 @@ std::optional<NoteSnapshot> WorkspaceStore::snapshot(qint64 noteId, bool include
     return value;
 }
 bool WorkspaceStore::capture(
-    qint64 noteId, const QString& reason, QString* error, bool pinned, const QString& label)
+    qint64 noteId, const QString& reason, QString* error, bool pinned, const QString& label, qint64* versionId)
 {
+    if(versionId)*versionId=0;
     const auto value = snapshot(noteId, false, error);
     if (!value)
         return false;
-    return captureSnapshot(*value, reason, error, pinned, label);
+    return captureSnapshot(*value, reason, error, pinned, label, versionId);
 }
 bool WorkspaceStore::captureSnapshot(
-    const NoteSnapshot& value, const QString& reason, QString* error, bool pinned, const QString& label)
+    const NoteSnapshot& value, const QString& reason, QString* error, bool pinned, const QString& label, qint64* versionId)
 {
+    if(versionId)*versionId=0;
     const qint64 noteId = value.note.id;
-    const QByteArray payload = packed(value);
-    const QByteArray hash = QCryptographicHash::hash(
-        QJsonDocument(value.toJson()).toJson(QJsonDocument::Compact), QCryptographicHash::Sha256);
+    const QByteArray json = QJsonDocument(value.toJson()).toJson(QJsonDocument::Compact);
+    const QByteArray hash = QCryptographicHash::hash(json, QCryptographicHash::Sha256);
     QSqlQuery latest(connection());
     latest.prepare("SELECT id,created_at,reason,pinned,fingerprint FROM note_versions WHERE note_id=? ORDER "
                    "BY id DESC LIMIT 1");
@@ -190,14 +193,19 @@ bool WorkspaceStore::captureSnapshot(
     qint64 replace = 0;
     if (latest.next())
     {
-        if (!pinned && latest.value(4).toByteArray() == hash)
+        if (!pinned && latest.value(4).toByteArray() == hash) {
+            if(versionId)*versionId=latest.value(0).toLongLong();
             return true;
+        }
         if (!pinned && reason == QStringLiteral("编辑保存") && latest.value(2).toString() == reason
             && !latest.value(3).toBool()
             && date(latest.value(1)).secsTo(QDateTime::currentDateTimeUtc()) < 300)
             replace = latest.value(0).toLongLong();
     }
     latest.finish();
+    // The before-image of an edit is normally already the latest version.
+    // Delay compression until we know a snapshot is actually needed.
+    const QByteArray payload = qCompress(json, 6);
     QSqlQuery query(connection());
     const QString stamp = now();
     if (replace)
@@ -222,7 +230,9 @@ bool WorkspaceStore::captureSnapshot(
         query.addBindValue(hash);
         query.addBindValue(payload);
     }
-    return execute(query, error) && prune(error);
+    if(!execute(query,error))return false;
+    if(versionId)*versionId=replace?replace:query.lastInsertId().toLongLong();
+    return pruneAfterWrite(noteId, error);
 }
 QList<NoteVersion> WorkspaceStore::versions(qint64 noteId, QString* error) const
 {
@@ -292,10 +302,22 @@ bool WorkspaceStore::setHistoryLimits(int keep, int limitMiB, QString* error)
 }
 bool WorkspaceStore::prune(QString* error)
 {
+    return pruneAfterWrite(0, error);
+}
+bool WorkspaceStore::pruneAfterWrite(qint64 noteId, QString* error)
+{
     QSqlQuery trim(connection());
-    trim.prepare(
-        "DELETE FROM note_versions WHERE id IN (SELECT id FROM (SELECT id,pinned,ROW_NUMBER() OVER(PARTITION "
-        "BY note_id ORDER BY id DESC) AS rank FROM note_versions) WHERE rank>? AND pinned=0)");
+    if (noteId > 0) {
+        // A single edit cannot change another note's version count. Pinned
+        // entries still count towards the limit but are never removed.
+        trim.prepare("DELETE FROM note_versions WHERE pinned=0 AND id IN "
+                     "(SELECT id FROM note_versions WHERE note_id=? ORDER BY id DESC LIMIT -1 OFFSET ?)");
+        trim.addBindValue(noteId);
+    } else {
+        trim.prepare(
+            "DELETE FROM note_versions WHERE id IN (SELECT id FROM (SELECT id,pinned,ROW_NUMBER() OVER(PARTITION "
+            "BY note_id ORDER BY id DESC) AS rank FROM note_versions) WHERE rank>? AND pinned=0)");
+    }
     trim.addBindValue(historyKeep());
     if (!execute(trim, error))
         return false;
@@ -430,12 +452,14 @@ bool WorkspaceStore::recordPosition(
                   "VALUES(?,?,?,?,?) ON CONFLICT(note_id) DO UPDATE SET "
                   "cursor_position=excluded.cursor_position,scroll_position=excluded.scroll_position,source_"
                   "mode=excluded.source_mode,opened_at=CASE WHEN ? THEN excluded.opened_at ELSE "
-                  "note_activity.opened_at END");
+                  "note_activity.opened_at END WHERE ? OR cursor_position<>excluded.cursor_position "
+                  "OR scroll_position<>excluded.scroll_position OR source_mode<>excluded.source_mode");
     query.addBindValue(noteId);
     query.addBindValue(std::max(0, cursor));
     query.addBindValue(std::max(0, scroll));
     query.addBindValue(now());
     query.addBindValue(sourceMode);
+    query.addBindValue(opened);
     query.addBindValue(opened);
     return execute(query, error);
 }
@@ -448,15 +472,23 @@ bool WorkspaceStore::setPinned(qint64 noteId, bool pinned, QString* error)
     query.addBindValue(pinned);
     return execute(query, error);
 }
-QList<NoteActivity> WorkspaceStore::activities() const
+QHash<qint64, NoteActivity> WorkspaceStore::listActivity(bool includeRecent, QString* error) const
 {
-    QList<NoteActivity> result;
+    QHash<qint64, NoteActivity> result;
     QSqlQuery query(connection());
-    if (query.exec("SELECT note_id,pinned,cursor_position,scroll_position,opened_at,source_mode FROM "
-                   "note_activity ORDER BY opened_at DESC"))
-        while (query.next())
-            result.append({ query.value(0).toLongLong(), query.value(1).toBool(), query.value(2).toInt(),
-                query.value(3).toInt(), date(query.value(4)), query.value(5).toBool() });
+    query.setForwardOnly(true);
+    if (!query.exec(includeRecent ? "SELECT note_id,pinned,opened_at FROM note_activity"
+                                  : "SELECT note_id,pinned FROM note_activity WHERE pinned=1")) {
+        errorText(error, query.lastError().text());
+        return {};
+    }
+    while (query.next()) {
+        NoteActivity item;
+        item.noteId = query.value(0).toLongLong();
+        item.pinned = query.value(1).toBool();
+        if (includeRecent) item.openedAt = date(query.value(2));
+        result.insert(item.noteId, item);
+    }
     return result;
 }
 QList<NoteTemplate> WorkspaceStore::templates(QString* error) const
@@ -688,6 +720,29 @@ bool WorkspaceStore::relinkFolder(qint64 folderId, const QString& directory, QSt
             }
     }
     QString rootsError;
+    // The rendered HTML contains absolute local image URLs. Invalidate the source
+    // digest so the regular source-sync path rebuilds it from the new directory.
+    for (const auto& mapping : notes) {
+        const auto current = snapshot(mapping.id, true, error);
+        if (!current) { database.rollback(); return false; }
+        QString html = current->note.html;
+        for (const auto format : {QUrl::PrettyDecoded, QUrl::FullyEncoded}) {
+            const auto before = QUrl::fromLocalFile(previous + '/').toString(format).toHtmlEscaped();
+            const auto after = QUrl::fromLocalFile(target + '/').toString(format).toHtmlEscaped();
+            html.replace("src=\"" + before, "src=\"" + after);
+        }
+        if (html != current->note.html) {
+            QSqlQuery rendered(database);
+            rendered.prepare("UPDATE notes SET html=?,content_hash=?,body_revision=body_revision+1 WHERE id=?");
+            rendered.addBindValue(html); rendered.addBindValue(Database::contentHash(html));
+            rendered.addBindValue(mapping.id);
+            if (!execute(rendered, error)) { database.rollback(); return false; }
+        }
+        QSqlQuery invalidate(database);
+        invalidate.prepare("UPDATE linked_sources SET source_hash=X'' WHERE note_id=?");
+        invalidate.addBindValue(mapping.id);
+        if (!execute(invalidate, error)) { database.rollback(); return false; }
+    }
     auto roots = refreshRootPaths(&rootsError);
     if (!rootsError.isEmpty()) {
         errorText(error, rootsError); database.rollback(); return false;
@@ -704,4 +759,12 @@ bool WorkspaceStore::relinkFolder(qint64 folderId, const QString& directory, QSt
     if (linkedFiles)
         *linkedFiles = notes.size();
     return true;
+}
+
+bool WorkspaceStore::preserveFolder(qint64 folderId, QString* error, int* linkedFiles, const QStringList& resources)
+{
+    const auto source = linkedFolderPath(folderId);
+    if (source.isEmpty()) { errorText(error, QStringLiteral("请选择已关联的文档目录。")); return false; }
+    const auto stored = ManagedStorage(m_database).preserve(source, ContentKind::Documents, resources, error);
+    return stored && relinkFolder(folderId, stored->path, error, linkedFiles);
 }

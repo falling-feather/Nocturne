@@ -1,4 +1,5 @@
 #include "MathSupport.h"
+#include "MarkdownTables.h"
 
 #include <QCache>
 #include <QBitArray>
@@ -436,7 +437,7 @@ void renderDelimitedMath(QTextDocument& document)
 }
 void setMarkdown(QTextDocument& document, const QString& markdown)
 {
-    document.setMarkdown(protectMarkdown(markdown), QTextDocument::MarkdownDialectGitHub);
+    MarkdownTables::setMarkdown(document,protectMarkdown(markdown));
     // A standalone block formula follows paragraph alignment and stays editable.
     for (auto block = document.begin(); block.isValid(); block = block.next()) {
         if (block.text().trimmed() != QString(QChar::ObjectReplacementCharacter)) continue;

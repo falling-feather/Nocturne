@@ -2,17 +2,24 @@
 
 #include "Database.h"
 #include "SourceFile.h"
+#include "NotebookTree.h"
+#include "DocumentImporter.h"
 
 #include <QCache>
+#include <QHash>
 #include <QList>
 #include <QMainWindow>
+#include <QJsonObject>
 
 class GlobalHotkey;
 class NoteEditor;
+class NocturneGlassPanel;
 class StickyNoteWindow;
-class NotebookTree;
 class FolderComboBox;
 class DocumentOutline;
+class StyleLibraryView;
+class PdfReader;
+class StarMapView;
 
 class QAction;
 class QCloseEvent;
@@ -44,28 +51,49 @@ class MainWindow final : public QMainWindow
     Q_OBJECT
 
 public:
+    QJsonObject maintenanceRequest(const QString& action);
+    void showStorageMigrationResult();
     explicit MainWindow(Database* database, QWidget* parent = nullptr);
     ~MainWindow() override;
 
 protected:
     void changeEvent(QEvent* event) override;
+    void showEvent(QShowEvent* event) override;
     void closeEvent(QCloseEvent* event) override;
     void resizeEvent(QResizeEvent* event) override;
     bool nativeEvent(const QByteArray& eventType, void* message, qintptr* result) override;
 
 private:
+    QTimer* m_indexRefreshTimer = nullptr;
+    bool saveForShutdown(QString* reason);
+    void finishQuit();
+    void ensureWorkspace();
     void buildUi();
     void buildMenus();
     void buildTray();
     void applyTheme();
     void chooseTheme(const QString& id);
+    void chooseLayout(const QString& id);
+    void showAppearance();
     void toggleFocusMode();
     void toggleTodoPanel();
     void updateAdaptiveLayout();
+    void alignNoteDetails();
     void updateDocumentInfo();
+    void updateWordCount();
     void connectSignals();
     void restoreWindowState();
     void buildWorkspaceUi();
+    void initializeCatalogUi();
+    bool rebuildCatalog(NotebookTree::Refresh mode, QString* error);
+    void editItemMetadata(ItemKey key);
+    void editItemRelations(ItemKey key);
+    void toggleStarMap();
+    void leaveStarMap();
+    void clearCatalogFilters();
+    void refreshStarMap();
+    void updateMetadataButton();
+    void openCatalogItem(ItemKey key);
     void loadSourceState(qint64 noteId, const NoteRecord& note);
     void toggleSourceView();
     void renderSourcePreview();
@@ -74,13 +102,23 @@ private:
     void reloadSource();
     void relinkSource();
     void relinkSelectedDirectory();
+    void preserveSelectedDirectory();
+    void preserveSource();
     void configureSelectedRefreshRoot();
     void refreshLinkedFolders();
+    void showRefreshChanges();
     void showHistory();
     void showRecovery();
     void showTemplates();
     void captureSelection();
     void showAiHandoff();
+    void showMemoryLibrary();
+    void showStyleLibrary();
+    void showStorageSettings();
+    void showStorageSpace();
+    bool showNotes();
+    void updateWorkspaceActions();
+    bool applyReviewedMarkdown(const QJsonObject& entry, const QString& markdown, QString* error);
     void showVoiceInput();
     void rememberReadingPosition();
     void navigateHistory(int delta);
@@ -88,10 +126,12 @@ private:
     bool keepRecoveryDraft(const QString& html, const QString& plainText);
 
     void ensureFirstNote();
-    void refreshNotes(qint64 preferredId = -1);
-    void loadNote(qint64 noteId);
+    void refreshNotes(qint64 preferredId = -1, NotebookTree::Refresh mode = NotebookTree::Refresh::Collapse);
+    void loadNote(qint64 noteId, bool selectingFromList = false);
     bool saveCurrentNote(bool force = false);
-    void scheduleSave();
+    enum class Edit { None, Title, Body };
+    bool hasPendingEdit() const { return m_pendingEdit != Edit::None; }
+    void scheduleSave(Edit edit = Edit::Body);
     void createNote();
     void collectStickies();
     void configureGlobalHotkey();
@@ -119,6 +159,7 @@ private:
     qint64 selectedFolderFilter() const;
 
     void refreshTodos();
+    void applyTodoMarkers();
     void addTodo();
     void clearCompletedTodos();
 
@@ -137,9 +178,9 @@ private:
     QString saveImageAttachment(const QImage& image, const QString& sourceName, QString* error);
 
     void cacheNote(const NoteRecord& note);
-    int summaryRevision(qint64 noteId) const;
     void selectCurrentFolderInEditor();
     void suspendHeavyContent();
+    void queueWorkspaceResume();
     void resumeHeavyContent();
 
     StickyNoteWindow* openSticky(qint64 noteId = 0, bool activate = true);
@@ -167,18 +208,31 @@ private:
     QDateTime m_currentCreatedAt;
     bool m_loadingNote = false;
     bool m_loadingFolders = false;
-    bool m_loadingTodos = false;
-    bool m_dirty = false;
+    QHash<qint64, QHash<QString, bool>> m_todoMarkers;
+    Edit m_pendingEdit = Edit::None;
     bool m_quitting = false;
     bool m_trayHintShown = false;
     bool m_contentSuspended = false;
     bool m_resumeQueued = false;
+    bool m_listRefreshPending = false;
+    QString m_pendingStatus;
+    bool m_pendingWarning = false;
     bool m_quitAfterBackup = false;
+    QThread* m_spaceThread = nullptr;
 
     QCache<qint64, NoteRecord> m_noteCache;
 
     QMenuBar* m_appMenuBar = nullptr;
-    QFrame* m_navigation = nullptr;
+    NocturneGlassPanel* m_navigation = nullptr;
+    QStackedWidget* m_workspaceStack = nullptr;
+    QStackedWidget* m_catalogStack = nullptr;
+    StarMapView* m_starMap = nullptr;
+    QToolButton* m_starMapButton = nullptr;
+    QToolButton* m_metadataButton = nullptr;
+    MetadataFilter m_metadataFilter;
+    QList<FolderRecord> m_catalogFolders;
+    bool m_graphActive = false;
+    StyleLibraryView* m_styleLibrary = nullptr;
     QFrame* m_todoPane = nullptr;
     QFrame* m_formatBar = nullptr;
     QWidget* m_writingColumn = nullptr;
@@ -197,6 +251,12 @@ private:
     QToolButton* m_openStickyButton = nullptr;
     QAction* m_focusAction = nullptr;
     QList<QAction*> m_themeActions;
+    QString m_editorTheme;
+    QList<QAction*> m_layoutActions;
+    QToolButton* m_directorySwitch = nullptr;
+    QToolButton* m_formatSwitch = nullptr;
+    bool m_readingTodos = false;
+    bool m_searchRevealed = false;
     bool m_focusMode = false;
     bool m_todoRequested = true;
     bool m_narrowTodoOverride = false;
@@ -219,6 +279,7 @@ private:
     NoteEditor* m_editor = nullptr;
     QStackedWidget* m_bodyStack = nullptr;
     QPlainTextEdit* m_sourceEditor = nullptr;
+    PdfReader* m_pdfReader = nullptr;
     QFrame* m_sourceBar = nullptr;
     QLabel* m_sourceState = nullptr;
     QToolButton* m_sourceToggle = nullptr;
@@ -227,6 +288,8 @@ private:
     std::optional<SourceSnapshot> m_sourceSnapshot;
     QString m_sourceLoadError;
     QThread* m_sourceRefresh = nullptr;
+    QList<DocumentChange> m_lastRefreshChanges;
+    QStringList m_lastRefreshErrors;
     QString m_viewMode = QStringLiteral("all");
     QComboBox* m_todoFolderFilter = nullptr;
     QList<qint64> m_navigationHistory;

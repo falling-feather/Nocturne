@@ -179,6 +179,18 @@ int main(int argc, char* argv[])
                     "short Chinese search falls back and finds note");
         ok &= check(database.listNoteSummaries(QStringLiteral("飞行城市"), &error).size() == 1,
                     "trigram-capable search finds Chinese substring");
+        const auto unicodeId = database.createNote("🌔航", "<p>星🌔航线</p>", "星🌔航线", &error);
+        ok &= check(unicodeId > 0 && database.listNoteSummaries("🌔航", &error).size() == 1
+                        && database.listNoteSummaries("星🌔航", &error).size() == 1,
+                    "two Unicode characters need a short search even with a surrogate pair");
+        ok &= check(database.softDeleteNote(unicodeId, &error), "temporary search entry goes to trash");
+        const QString prefix = QStringLiteral("开头 ") + QString(176, QChar(u'字'));
+        const QString excerptBody = QStringLiteral(" \n\t开头 \t\r\n") + prefix.mid(3) + QStringLiteral("🌔航后续");
+        const auto excerptId = database.createNote("边界摘要", excerptBody, excerptBody, &error);
+        const auto excerptRecord = database.note(excerptId, &error);
+        ok &= check(excerptRecord && excerptRecord->excerpt == prefix && excerptRecord->plainText == excerptBody,
+                    "excerpt normalizes whitespace without splitting a surrogate pair or editing the body");
+        ok &= check(database.softDeleteNote(excerptId, &error), "temporary excerpt entry goes to trash");
 
         const qint64 folderId = database.createFolder(QStringLiteral("游戏设计"), &error);
         ok &= check(folderId > 0, "folder creates");

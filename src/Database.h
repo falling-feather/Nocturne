@@ -6,6 +6,7 @@
 #include <QString>
 
 #include <optional>
+#include "ItemMetadata.h"
 
 struct NoteSummary {
     qint64 id = 0;
@@ -17,6 +18,7 @@ struct NoteSummary {
     QByteArray contentHash;
     QDateTime createdAt;
     QDateTime updatedAt;
+    ItemMetadata metadata;
 };
 
 struct NoteRecord : NoteSummary {
@@ -29,6 +31,7 @@ struct FolderRecord {
     qint64 parentId = 0;
     QString name;
     int sortOrder = 0;
+    ItemMetadata metadata;
 };
 
 struct TodoRecord {
@@ -40,6 +43,7 @@ struct TodoRecord {
     qint64 noteId = 0;
     QString anchor;
     QString noteTitle;
+    qint64 noteFolderId = 0;
 };
 
 struct NoteSourceRecord {
@@ -57,9 +61,16 @@ struct LinkedSourceRecord {
     QByteArray sourceHash;
     QDateTime linkedAt;
 };
+enum class DocumentChangeKind { Added, Updated, FolderAdded, Missing };
+struct LinkedNoteChange {
+    DocumentChangeKind kind = DocumentChangeKind::Added;
+    qint64 beforeVersion = 0, afterVersion = 0;
+};
 
 class Database {
 public:
+    static QByteArray contentHash(const QString& html);
+    static QString noteExcerpt(const QString& plainText);
     static constexpr qint64 AllFolders = -1;
     static constexpr qint64 UnfiledFolder = 0;
 
@@ -71,6 +82,9 @@ public:
 
     bool open(QString *error = nullptr);
     QString dataDirectory() const;
+    qint64 dataVersion() const;
+    bool hasActiveNotes(QString* error = nullptr) const;
+    static bool compactStorage(const QString& directory, QString* error);
 
     QList<NoteSummary> listNoteSummaries(const QString &filter = QString(),
                                          QString *error = nullptr,
@@ -114,20 +128,25 @@ public:
                       QString *error = nullptr);
     bool deleteFolder(qint64 id, QString *error = nullptr);
     bool moveFolder(qint64 id, qint64 parentId, QString* error = nullptr);
+    bool moveFolders(const QList<qint64>& ids, qint64 parentId, QString* error = nullptr);
     qint64 importNote(const QString& sourcePath, const QByteArray& sourceHash,
         const QString& title, const QString& html, const QString& plainText,
         qint64 folderId, bool* skipped, QString* error = nullptr);
     qint64 linkNote(const QString& sourcePath, const QByteArray& sourceHash,
         const QString& sourceKind, const QString& title, const QString& html,
         const QString& plainText, qint64 folderId, bool* skipped,
-        QString* error = nullptr, const QByteArray* sourceBytes = nullptr);
+        QString* error = nullptr, const QByteArray* sourceBytes = nullptr,
+        const QString& libraryScope = {}, LinkedNoteChange* change = nullptr);
     QString noteSourcePath(qint64 noteId) const;
     qint64 ensureImportedFolder(const QString& sourcePath, const QString& name,
         qint64 parentId, QString* error = nullptr);
     qint64 ensureLinkedFolder(const QString& sourcePath, const QString& name,
-        qint64 parentId, QString* error = nullptr);
+        qint64 parentId, QString* error = nullptr, const QString& libraryScope = {});
     std::optional<LinkedSourceRecord> linkedSource(qint64 noteId,
         QString* error = nullptr) const;
+    QList<LinkedSourceRecord> linkedSourcesUnder(const QString& directory, QString* error = nullptr) const;
+    bool relinkReadOnlyFile(const LinkedSourceRecord& source,const QByteArray& expectedContentHash,
+        const QString& html,const QString& plainText,QString* error=nullptr);
     bool updateLinkedSourceHash(qint64 noteId, const QByteArray& sourceHash,
         QString* error = nullptr);
 
@@ -151,7 +170,11 @@ public:
     bool saveQuickNote(const QString &text, QString *error = nullptr);
 
 private:
+    friend class MetadataStore;
     friend class WorkspaceStore;
+    friend class MemoryLibraryStore;
+    friend class StyleLibraryStore;
+    friend class ManagedStorage;
     QString connectionName_;
     QString dataDirectory_;
     bool ftsEnabled_ = false;

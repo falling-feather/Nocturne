@@ -12,7 +12,7 @@ class QPaintEvent;
 
 namespace NocturneUi {
 
-// Three small palettes share the same native widget tree and vector icons.
+// Palettes share one native widget tree and vector icons.
 struct Theme {
     QString id, name;
     QColor rail, titleBar, sidebar, paper, panel, border;
@@ -22,10 +22,12 @@ struct Theme {
 enum class Glyph {
     Notebook, Sticky, Book, Todo, Settings, Palette, Search, Folder,
     Plus, Close, Minimize, Maximize, Restore, Focus, Image, Bullet,
-    Numbered, Pin, More, Trash, Chevron, ArrowLeft
+    Numbered, Pin, More, Trash, Chevron, ArrowLeft, Memory, Filter, Refresh, Constellation,
+    ArrowRight, Directory, Format, Outline, AlignLeft, AlignCenter, AlignRight, ImageSize, Math, Tag
 };
 
 const Theme& theme();
+QList<Theme> availableThemes();
 void setTheme(const QString& id);
 QString styleSheet();
 void applyPalette();
@@ -33,18 +35,28 @@ QIcon icon(Glyph glyph, const QColor& color = QColor());
 void setGlyph(QObject* object, Glyph glyph);
 void refreshIcons(QWidget* root);
 
-enum NoteDataRole {
-    NoteTitleRole = Qt::UserRole + 10,
-    NoteExcerptRole,
-    NoteGroupRole,
-    NoteTimeRole,
-    NoteKindRole
-};
+constexpr int NoteTitleRole = Qt::UserRole + 10;
 
 QString serifFamily();
 QString sansFamily();
 
 } // namespace NocturneUi
+
+class MoonLogo final : public QWidget
+{
+public:
+    explicit MoonLogo(QWidget* parent, int size);
+protected:
+    void paintEvent(QPaintEvent*) override;
+};
+
+class OrbitStrip final : public QWidget
+{
+public:
+    using QWidget::QWidget;
+protected:
+    void paintEvent(QPaintEvent*) override;
+};
 
 class NocturneComboBox : public QComboBox
 {
@@ -66,13 +78,15 @@ protected:
 class NocturneGlassPanel final : public QFrame
 {
 public:
-    explicit NocturneGlassPanel(bool decorativeRipples, QWidget* parent = nullptr);
+    explicit NocturneGlassPanel(bool onRight, QWidget* parent = nullptr);
+    void setLandscapeHeight(int height);
 
 protected:
     void paintEvent(QPaintEvent* event) override;
 
 private:
-    bool m_decorativeRipples = false;
+    bool m_onRight = false;
+    int m_landscapeHeight = 0;
 };
 
 class NocturnePaperPanel final : public QFrame
@@ -82,18 +96,6 @@ public:
 
 protected:
     void paintEvent(QPaintEvent* event) override;
-};
-
-class NocturneNoteDelegate final : public QStyledItemDelegate
-{
-public:
-    explicit NocturneNoteDelegate(QObject* parent = nullptr);
-
-    void paint(QPainter* painter,
-               const QStyleOptionViewItem& option,
-               const QModelIndex& index) const override;
-    QSize sizeHint(const QStyleOptionViewItem& option,
-                   const QModelIndex& index) const override;
 };
 
 class NocturneTodoDelegate final : public QStyledItemDelegate

@@ -1,4 +1,4 @@
-"""Collect notices and exact MSYS2 source-package links for shipped DLLs.
+"""Collect notices and exact MSYS2 sources or vendor distributions for shipped DLLs.
 
 Only Python's standard library is required. No user data is collected.
 """
@@ -24,6 +24,13 @@ def desc_fields(path):
 
 
 def verify_source(entry):
+    if "distributionArchive" in entry:
+        request = urllib.request.Request(entry["distributionArchive"], method="HEAD", headers={"User-Agent": "Nocturne-release"})
+        with urllib.request.urlopen(request, timeout=30) as response:
+            if response.status != 200:
+                raise RuntimeError("Vendor distribution unavailable: " + entry["package"])
+            entry["distributionBytes"] = int(response.headers.get("Content-Length", "0"))
+        return entry
     base = "https://repo.msys2.org/mingw/sources/"
     stem = entry["sourcePackage"] + "-" + entry["version"].split(":")[-1] + ".src.tar."
     errors = []
@@ -46,14 +53,32 @@ def main():
     parser.add_argument("--package-dir", type=Path, required=True)
     parser.add_argument("--msys-root", type=Path, default=Path("D:/msys64"))
     parser.add_argument("--verify-sources", action="store_true")
+    parser.add_argument("--vendor-manifest", type=Path)
     args = parser.parse_args()
     package = args.package_dir.resolve()
     dlls = {path.name: path for path in package.rglob("*.dll")}
     found = set()
     entries = []
+    if args.vendor_manifest:
+        vendor = json.loads(args.vendor_manifest.read_text(encoding="utf-8"))
+        for entry in vendor["components"]:
+            if not entry.get("distributionArchive") or not entry.get("distributionSha256"):
+                raise RuntimeError("Vendor distribution identity is incomplete")
+            for relative in entry["licenseFiles"]:
+                file = (package / relative).resolve()
+                if not file.is_relative_to(package) or not file.is_file():
+                    raise RuntimeError("Missing vendor license: " + relative)
+            for relative in entry["binaries"]:
+                file = (package / relative).resolve()
+                if not file.is_relative_to(package) or not file.is_file() or sha256(file) != entry["binaryHashes"].get(relative):
+                    raise RuntimeError("Vendor binary identity mismatch: " + relative)
+                if file.name in found:
+                    raise RuntimeError("Duplicate binary attribution: " + relative)
+                found.add(file.name)
+            entries.append(entry)
     for metadata in sorted((args.msys_root / "var/lib/pacman/local").glob("mingw-w64-ucrt-x86_64-*/desc")):
         files = (metadata.parent / "files").read_text(encoding="utf-8").splitlines()
-        owned = [name for name in files if not name.endswith("/") and Path(name).name in dlls]
+        owned = [name for name in files if not name.endswith("/") and Path(name).name in dlls and Path(name).name not in found]
         if not owned:
             continue
         fields = desc_fields(metadata)
@@ -94,12 +119,12 @@ def main():
         })
     missing = sorted(set(dlls) - found)
     if missing:
-        raise RuntimeError("No installed-package attribution for: " + ", ".join(missing))
+        raise RuntimeError("No verified supplier attribution for: " + ", ".join(missing))
     if args.verify_sources:
         with concurrent.futures.ThreadPoolExecutor(max_workers=6) as pool:
             entries = list(pool.map(verify_source, entries))
     manifest = {
-        "distribution": "MSYS2 UCRT64", "sourceLinksVerified": args.verify_sources,
+        "distribution": "MSYS2 UCRT64 and declared vendor redistributables", "sourceLinksVerified": args.verify_sources,
         "note": "Package license declarations cover full supplier packages, which may include tools not shipped here.",
         "components": entries
     }
@@ -116,8 +141,15 @@ def main():
         "| --- | --- | --- |",
     ]
     for entry in entries:
+        if "distributionArchive" in entry:
+            continue
         lines.append("| " + entry["sourcePackage"] + " | " + entry["version"]
                      + " | [Download corresponding source](" + entry["sourceArchive"] + ") |")
+    vendors = [entry for entry in entries if "distributionArchive" in entry]
+    if vendors:
+        lines.extend(["", "## Vendor redistributables", "", "These are vendor SDK distributions under their included licenses, not claims of complete open-source archives.", "", "| Component | Version | Vendor distribution |", "| --- | --- | --- |"])
+        for entry in vendors:
+            lines.append("| " + entry["package"] + " | " + entry["version"] + " | [Exact SDK distribution](" + entry["distributionArchive"] + ") |")
     (package / "THIRD_PARTY_SOURCES.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     print(json.dumps({"components": len(entries), "dlls": len(found), "sourcesVerified": args.verify_sources}))
 

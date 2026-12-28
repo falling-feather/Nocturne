@@ -2,6 +2,9 @@
 
 #include <QDateTime>
 #include <QString>
+#include <optional>
+
+class QFileInfo;
 
 enum class BackupKind {
     Automatic,
@@ -14,6 +17,8 @@ struct BackupResult {
     QString directory;
     QString error;
     int removedOldBackups = 0;
+    qint64 savedBytes = 0;
+    int compressionSkipped = 0;
 };
 
 class BackupManager final
@@ -22,9 +27,10 @@ public:
     static constexpr int AutomaticRetention = 7;
     static constexpr int ManualRetention = 10;
 
-    explicit BackupManager(QString dataDirectory);
+    explicit BackupManager(QString dataDirectory, QString backupDirectory = {});
 
     QString backupRoot() const;
+    static std::optional<BackupKind> snapshotKind(const QFileInfo& directory);
     bool hasAutomaticBackupForDate(const QDate& localDate) const;
     BackupResult create(BackupKind kind,
                         const QDateTime& now = QDateTime(),
@@ -32,4 +38,5 @@ public:
 
 private:
     QString m_dataDirectory;
+    QString m_backupDirectory;
 };

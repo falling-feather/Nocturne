@@ -28,7 +28,7 @@ public:
 
 public slots:
     void summon();
-    void flushSave();
+    bool flushSave();
     void reloadFromDatabase();
     void setPinned(bool pinned);
 

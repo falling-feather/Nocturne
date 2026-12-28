@@ -1,6 +1,8 @@
 #pragma once
 
+#include <QCache>
 #include <QImage>
+#include <QUrl>
 #include <QStringList>
 #include <QTextEdit>
 #include <QHash>
@@ -33,6 +35,7 @@ public:
     bool locateTodo(const QString& anchor);
     void setTodoStates(const QHash<QString, bool>& states);
     void setHtml(const QString& html);
+    void insertLocalImage(const QUrl& url, const QImage& image);
     void repairImageBlocks();
     void setImageCaption(int position, const QString& caption);
     bool hasImageAtCursor() const;
@@ -60,6 +63,7 @@ signals:
     void todoActivated(const QString& anchor);
 
 protected:
+    QVariant loadResource(int type, const QUrl& name) override;
     bool canInsertFromMimeData(const QMimeData* source) const override;
     void insertFromMimeData(const QMimeData* source) override;
     QMimeData* createMimeDataFromSelection() const override;
@@ -73,6 +77,12 @@ protected:
 
 private:
     QSyntaxHighlighter* m_contrastHighlighter = nullptr;
+    mutable QHash<QUrl, QSize> m_imageSizes;
+    mutable QCache<QUrl, QImage> m_inlineImages;
+    QUrl localImageUrl(const QUrl& name) const;
+    void cacheLocalImage(const QUrl& url, const QImage& image) const;
+    QImage readLocalImage(const QUrl& url) const;
+    QSize localImageSize(const QUrl& name);
     QPoint m_linkPressPosition;
     QString m_pressedTodo;
     int m_pressedImage = -1;

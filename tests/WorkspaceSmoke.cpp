@@ -30,6 +30,18 @@ int main(int argc, char** argv)
     Database database;
     check(database.open(&error), "schema opens");
     WorkspaceStore store(database);
+    {
+        const auto parent=database.createFolder("batch destination",&error);
+        const auto first=database.createFolder("batch first",&error);
+        const auto second=database.createFolder("batch second",&error);
+        const auto linkedPath=profile.filePath("batch-linked");
+        check(database.ensureLinkedFolder(linkedPath,"batch first",0,&error)==first,"folder fixture registers its existing source mapping");
+        auto parentOf=[&](qint64 id){for(const auto& f:database.listFolders())if(f.id==id)return f.parentId;return qint64(-1);};
+        check(!database.moveFolders({first,999999999},parent,&error)&&parentOf(first)==0,"a failed batch move rolls back earlier folder updates");
+        check(database.moveFolders({first,second},parent,&error)&&parentOf(first)==parent&&parentOf(second)==parent,"batch moves retain original folder identities");
+        check(database.ensureLinkedFolder(linkedPath,"batch first",0,&error)==first&&parentOf(first)==parent,"refreshing a known folder does not undo its repaired parent");
+        check(!database.moveFolders({parent},first,&error)&&parentOf(parent)==0,"batch move rejects descendant cycles");
+    }
     const auto note = database.createNote("history", "<p>one</p>", "one", &error);
     check(database.updateNote(note, "history", "<p>two</p>", "two", &error), "first edit saves with history");
     check(database.updateNote(note, "history", "<p>three</p>", "three", &error), "second edit saves");
@@ -157,6 +169,26 @@ int main(int argc, char** argv)
             "deleting a folder revokes its independent scan permission transactionally");
         database.ensureLinkedFolder(moved.filePath("docs"), "recreated container", project, &error);
         check(store.linkedFolderRoots().isEmpty(), "recreating a container never revives a deleted scan permission");
+    }
+    {
+        check(store.setHistoryLimits(10, 32, &error), "limited history enabled");
+        const auto focus = database.createNote("many versions", "<p>first</p>", "first", &error);
+        const auto untouched = store.versions(note);
+        qint64 checkpoint = 0;
+        check(store.capture(focus, "checkpoint", &error, true, "起点", &checkpoint),
+              "checkpoint created before repeated saves");
+        for (int i = 0; i < 15; ++i) {
+            const auto text = QStringLiteral("version %1").arg(i);
+            check(database.updateNote(focus, "many versions", "<p>" + text + "</p>", text, &error,
+                                      QStringLiteral("外部同步")), "independent versions saved");
+        }
+        const auto after = store.versions(focus);
+        check(after.size() == 11 && after.last().id == checkpoint && after.last().pinned
+              && store.version(checkpoint) && store.version(checkpoint)->note.plainText == "first",
+              "per-note trimming keeps the ten newest versions plus an older pinned checkpoint");
+        check(store.versions(note).size() == untouched.size(), "local version pruning respects other notes");
+        check(store.prune(&error) && store.versions(focus).size() == after.size(),
+              "full maintenance and incremental pruning use the same retention policy");
     }
     std::cout << (ok ? "PASS" : "FAIL") << ": workspace history, recovery and safe source writes\n";
     return ok ? 0 : 1;

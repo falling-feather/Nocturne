@@ -1,11 +1,13 @@
 #include "Database.h"
 #include "ProfileMigration.h"
 #include "DocumentImporter.h"
+#include <QRadioButton>
 #include "MainWindow.h"
 #include "NoteEditor.h"
 #include "NotebookTree.h"
 #include "NocturneStyle.h"
 #include "MathSupport.h"
+#include "TextDiff.h"
 #include "WorkspaceStore.h"
 #include "DocumentOutline.h"
 #include "FolderComboBox.h"
@@ -94,6 +96,35 @@ bool runDocumentWorkflowTests(Database& database, MainWindow& window, const QStr
         return worker.wait(1000);
     };
     std::cerr << "WORKFLOW stage: import\n";
+    {
+        QTemporaryDir originals;
+        QDir().mkpath(originals.filePath("docs/images"));
+        QFile document(originals.filePath("docs/managed.md"));
+        check(document.open(QIODevice::WriteOnly), "managed folder fixture opens");
+        document.write("# StoredFolderFixture\n![diagram](images/diagram.png)"); document.close();
+        QImage diagram(3, 3, QImage::Format_ARGB32); diagram.fill(Qt::cyan);
+        check(diagram.save(originals.filePath("docs/images/diagram.png")), "managed folder image saves");
+        DocumentImporter managed({originals.filePath("docs")}, root);
+        managed.setStorageMode(StorageMode::Managed);
+        check(runWorker(managed) && managed.errors.isEmpty() && managed.imported == 1,
+            "managed document directory imports through the real worker");
+        const auto linked = database.linkedSource(managed.lastNoteId);
+        check(linked && ManagedStorage(database).containing(linked->sourcePath), "import uses the saved document path");
+        check(originals.remove(), "remove isolated source directory");
+        QString storedHtml, storedPlain;
+        check(linked && DocumentImporter::readDocument(linked->sourcePath, &storedHtml, &storedPlain)
+            && storedPlain.contains("StoredFolderFixture"), "document remains readable after source deletion");
+        QTemporaryDir outside;
+        QDir().mkpath(outside.filePath("docs"));
+        document.setFileName(outside.filePath("docs/outside.md"));
+        check(document.open(QIODevice::WriteOnly), "outside image fixture opens");
+        document.write("![outside](../outside.png)"); document.close();
+        diagram.save(outside.filePath("outside.png"));
+        DocumentImporter invalid({outside.filePath("docs")}, root);
+        invalid.setStorageMode(StorageMode::Managed);
+        check(runWorker(invalid) && !invalid.errors.isEmpty() && invalid.imported == 0,
+            "folder import rejects resources beyond the selected directory");
+    }
     DocumentImporter importer({sourceRoot}, root);
     check(runWorker(importer), "batch import completes");
     if (importer.isRunning()) { importer.requestInterruption(); importer.wait(); return false; }
@@ -295,16 +326,22 @@ bool runDocumentWorkflowTests(Database& database, MainWindow& window, const QStr
     check(outline.headingCount() == 0 && headingTree->topLevelItemCount() == 0, "new note clears old outline");
     outline.hide();
     FolderComboBox choices;
-    choices.setFolders(database.listFolders(), true); choices.show(); choices.showPopup(); settle(30);
+    choices.setFolders(database.listFolders(), true);
+    check(!choices.findChild<QTreeWidget*>("folderChoiceTree") && choices.findData(childA) >= 0,
+          "folder selection works without constructing a hidden popup tree");
+    choices.show(); choices.showPopup(); settle(30);
     auto* choiceTree = choices.findChild<QTreeWidget*>("folderChoiceTree");
     QTreeWidgetItem* rootChoice = nullptr;
     for (int i = 0; i < choiceTree->topLevelItemCount(); ++i)
         if (choiceTree->topLevelItem(i)->data(0, Qt::UserRole).toLongLong() == root) rootChoice = choiceTree->topLevelItem(i);
     check(rootChoice && !rootChoice->isExpanded() && rootChoice->childCount() >= 2, "folder chooser starts at collapsed first-level folders");
     if (rootChoice) {
+        choiceTree->scrollToItem(rootChoice);
+        settle(30);
         const QPoint arrow = choiceTree->visualItemRect(rootChoice).topLeft() + QPoint(-10, 16);
-        QMouseEvent press(QEvent::MouseButtonPress, arrow, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
-        QMouseEvent release(QEvent::MouseButtonRelease, arrow, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
+        const auto globalArrow = choiceTree->viewport()->mapToGlobal(arrow);
+        QMouseEvent press(QEvent::MouseButtonPress, arrow, globalArrow, Qt::LeftButton, Qt::LeftButton, Qt::NoModifier);
+        QMouseEvent release(QEvent::MouseButtonRelease, arrow, globalArrow, Qt::LeftButton, Qt::NoButton, Qt::NoModifier);
         QApplication::sendEvent(choiceTree->viewport(), &press); QApplication::sendEvent(choiceTree->viewport(), &release);
         check(rootChoice->isExpanded() && choices.findChild<QFrame*>("folderTreePopup")->isVisible()
             && choices.currentData().toLongLong() == Database::AllFolders, "folder arrow expands without selecting or closing");
@@ -314,16 +351,77 @@ bool runDocumentWorkflowTests(Database& database, MainWindow& window, const QStr
     }
     choices.hide();
     QSettings().remove("navigation/expandedFoldersV2");
+    NoteSummary treeFixture;
+    treeFixture.id = 1;
+    treeFixture.folderId = childA;
+    treeFixture.title = "fixture";
+    {
+        NotebookTree onDemand;
+        onDemand.rebuildFolders({});
+        auto* unfiled = onDemand.topLevelItem(0);
+        for (int i = 0; i < 500; ++i) {
+            NoteSummary summary;
+            summary.id = 1000 + i;
+            summary.title = QString::number(i);
+            onDemand.addNote(summary, {}, i == 250);
+        }
+        onDemand.finishRebuild(false);
+        check(unfiled && unfiled->childCount() == 0 && unfiled->text(1) == "500",
+              "closed folder counts notes without creating rows");
+        onDemand.setCurrentRow(250, false);
+        auto* selected = onDemand.currentItem();
+        check(selected && unfiled->childCount() == 1 && !unfiled->isExpanded(),
+              "a collapsed current note does not materialize its siblings");
+        unfiled->setExpanded(true);
+        check(unfiled->childCount() == 500 && unfiled->child(250) == selected
+                  && unfiled->child(0)->text(0) == "0" && unfiled->child(499)->text(0) == "499"
+                  && selected->text(0).contains(QStringLiteral("★")),
+              "expanding restores the original sort order, selection and pinned state");
+        unfiled->setExpanded(false);
+        unfiled->setExpanded(true);
+        check(unfiled->childCount() == 500, "reopening the same folder does not duplicate items");
+    }
     NotebookTree compactTree; compactTree.rebuildFolders(database.listFolders());
-    compactTree.addNote("fixture", childA); compactTree.finishRebuild(false); compactTree.setCurrentRow(0, false);
+    compactTree.addNote(treeFixture); compactTree.finishRebuild(false); compactTree.setCurrentRow(0, false);
     bool closed = true;
     for (int i = 0; i < compactTree.topLevelItemCount(); ++i) closed &= !compactTree.topLevelItem(i)->isExpanded();
     check(closed, "restoring the current note does not expand top-level navigation folders");
-    compactTree.rebuildFolders(database.listFolders()); compactTree.addNote("fixture", childA); compactTree.finishRebuild(true);
-    compactTree.rebuildFolders(database.listFolders()); compactTree.addNote("fixture", childA); compactTree.finishRebuild(false);
+    compactTree.rebuildFolders(database.listFolders(),NotebookTree::Refresh::Search); compactTree.addNote(treeFixture); compactTree.finishRebuild(true);
+    check(compactTree.item(0)->parent()->isExpanded(),"explicit search reveals matching note paths");
+    compactTree.rebuildFolders(database.listFolders()); compactTree.addNote(treeFixture); compactTree.finishRebuild(false);
     closed = true;
     for (int i = 0; i < compactTree.topLevelItemCount(); ++i) closed &= !compactTree.topLevelItem(i)->isExpanded();
     check(closed, "temporary search expansion does not overwrite normal navigation state");
+    auto* nestedFolder=compactTree.item(0)->parent();
+    auto* parentFolder=nestedFolder?nestedFolder->parent():nullptr;
+    if(parentFolder){
+        parentFolder->setExpanded(true);nestedFolder->setExpanded(true);
+        parentFolder->setExpanded(false);parentFolder->setExpanded(true);
+        check(!nestedFolder->isExpanded(),"reopening a folder reveals one level instead of restoring hidden expanded descendants");
+        const auto parentFolderId=parentFolder->data(0,Qt::UserRole).toLongLong();
+        compactTree.rebuildFolders(database.listFolders());compactTree.addNote(treeFixture);compactTree.finishRebuild(false);
+        bool collapsed=true;
+        for(int i=0;i<compactTree.topLevelItemCount();++i)collapsed&=!compactTree.topLevelItem(i)->isExpanded();
+        check(collapsed,"ordinary tree rebuilding resets expansion instead of replaying old browsing state");
+        for(auto* ancestor=compactTree.item(0)->parent()->parent();ancestor;ancestor=ancestor->parent())ancestor->setExpanded(true);
+        compactTree.rebuildFolders(database.listFolders(),NotebookTree::Refresh::Preserve);
+        compactTree.addNote(treeFixture);compactTree.finishRebuild(false);
+        check(compactTree.item(0)->parent()->parent()->isExpanded()&&!compactTree.item(0)->parent()->isExpanded(),
+            "background rebuilding preserves only the branch already visible to the reader");
+        compactTree.setCurrentItem(compactTree.item(0)->parent()->parent());
+        key(&compactTree,Qt::Key_Asterisk,"*");
+        check(!compactTree.item(0)->parent()->isExpanded(),"asterisk does not recursively expand descendants");
+        compactTree.collapseFolders();
+        compactTree.rebuildFolders(database.listFolders(),NotebookTree::Refresh::Preserve);
+        compactTree.addNote(treeFixture);compactTree.finishRebuild(false);
+        check(!compactTree.item(0)->parent()->parent()->isExpanded(),"background updates do not reopen collapsed branches");
+        QSettings().setValue("navigation/expandedFoldersV2",QStringList{QString::number(parentFolderId)});
+        NotebookTree fresh;fresh.rebuildFolders(database.listFolders());fresh.addNote(treeFixture);fresh.finishRebuild(false);
+        bool startupCollapsed=true;
+        for(int i=0;i<fresh.topLevelItemCount();++i)startupCollapsed&=!fresh.topLevelItem(i)->isExpanded();
+        check(startupCollapsed,"navigation startup ignores legacy expanded-folder preferences");
+    }
+    QSettings().remove("navigation/expandedFoldersV2");
     scratch.clear();
     scratch.setPlainText(QStringLiteral("语义标题"));
     scratch.applyHeadingLevel(4);
@@ -346,6 +444,26 @@ bool runDocumentWorkflowTests(Database& database, MainWindow& window, const QStr
     scratch.applyCodeBlock();
     check(scratch.toMarkdown().contains("```"), "code block exports fenced Markdown");
 
+    {
+        QTextDocument preview;
+        const QString pipes=QStringLiteral("## 项目导航\n\n| 项目甲 | 待审阅 | 资料整理 |\n| 项目乙 | 制作中 | 阅读工具 |\n\n结尾");
+        MathSupport::setMarkdown(preview,pipes);
+        QTextTable* table=nullptr;
+        for(auto* frame:preview.rootFrame()->childFrames())if(auto* candidate=qobject_cast<QTextTable*>(frame))table=candidate;
+        check(table&&table->rows()==2&&table->columns()==3&&table->format().headerRowCount()==0,
+            "headerless pipe rows render as a table without inventing a header");
+        check(preview.toPlainText().contains(QStringLiteral("项目甲"))&&preview.toPlainText().contains(QStringLiteral("结尾")),
+            "headerless preview preserves all surrounding content");
+        MathSupport::setMarkdown(preview,"```txt\n| a | b |\n| c | d |\n```\n");
+        check(preview.rootFrame()->childFrames().isEmpty()&&preview.toPlainText().contains("| a | b |"),
+            "code-fenced pipe rows remain literal code");
+        QStringList before,after;
+        for(int i=0;i<80;++i){before.append(QString("context %1").arg(i));after.append(before.last());}
+        after[2]="changed one";after[72]="changed two";
+        const auto diff=TextDiff::unified(before.join('\n'),after.join('\n'));
+        check(diff.count("@@ ")==2&&!diff.contains("context 30")&&diff.contains("-context 2")&&diff.contains("+changed two"),
+            "diff separates distant edits into contextual hunks and omits unchanged middle paragraphs");
+    }
     std::cerr << "WORKFLOW stage: import UI\n";
     QTimer inspectImport;
     inspectImport.setSingleShot(true);
@@ -374,6 +492,12 @@ bool runDocumentWorkflowTests(Database& database, MainWindow& window, const QStr
             result && result->windowTitle().contains(QStringLiteral("导入结果"))) {
             resultSeen = true; result->accept();
         }
+        if (auto* storage = window.findChild<QDialog*>("storageChoiceDialog"); storage && storage->isVisible()) {
+            check(storage->grab().save(QDir(outputDirectory).filePath("Nocturne-storage-choice.png")), "storage choice screenshot saves");
+            auto* choice = storage->findChild<QRadioButton*>(chooseFolder ? "linkedStorageChoice" : "managedStorageChoice");
+            if (choice) choice->setChecked(true);
+            if (auto* accept = storage->findChild<QPushButton*>("confirmStorageChoice")) accept->click();
+        }
     });
     importDriver.start(60);
     window.findChild<QAction*>(QStringLiteral("importFilesAction"))->trigger();
@@ -381,11 +505,15 @@ bool runDocumentWorkflowTests(Database& database, MainWindow& window, const QStr
     inspectImport.stop();
     check(filePicked && resultSeen, "file import action runs picker, worker, and result dialog");
     chooseFolder = true; filePicked = false; resultSeen = false;
-    const auto foldersBeforeRepeat = database.listFolders().size();
     inspectImport.start(10000); importDriver.start(60);
     window.findChild<QAction*>(QStringLiteral("importFolderAction"))->trigger();
     importDriver.stop(); inspectImport.stop();
     check(filePicked && resultSeen, "directory import action runs the complete UI workflow");
+    const auto foldersBeforeRepeat = database.listFolders().size();
+    filePicked = false; resultSeen = false;
+    inspectImport.start(10000); importDriver.start(60);
+    window.findChild<QAction*>(QStringLiteral("importFolderAction"))->trigger();
+    importDriver.stop(); inspectImport.stop();
     check(database.listFolders().size() == foldersBeforeRepeat, "reimport from another selection does not create empty duplicate directories");
 
     std::cerr << "WORKFLOW stage: annotation\n";
@@ -413,6 +541,23 @@ bool runDocumentWorkflowTests(Database& database, MainWindow& window, const QStr
     check(linked.size() == 1, "selected text creates a linked todo");
     if (linked.isEmpty()) return false;
     const auto todo = linked.first();
+    auto* taskFolder = window.findChild<QComboBox*>("todoFolderFilter");
+    const auto* current = tree->currentItem();
+    const auto* ancestor = current && current->parent() ? current->parent()->parent() : nullptr;
+    if (taskFolder && ancestor) {
+        auto showsTask = [&] {
+            for (int i = 0; i < todos->count(); ++i)
+                if (todos->item(i)->data(Qt::UserRole).toLongLong() == todo.id) return true;
+            return false;
+        };
+        const int ancestorIndex = taskFolder->findData(ancestor->data(0, Qt::UserRole));
+        taskFolder->setCurrentIndex(ancestorIndex);
+        check(ancestorIndex >= 0 && showsTask(), "task filter includes descendants of the project");
+        taskFolder->setCurrentIndex(taskFolder->findData(Database::UnfiledFolder));
+        check(!showsTask(), "unfiled tasks omit a task linked to a nested folder");
+        taskFolder->setCurrentIndex(taskFolder->findData(Database::AllFolders));
+        check(showsTask(), "clearing the project filter restores linked tasks");
+    } else check(false, "nested task and filter are available");
     check(database.note(importedId)->html.contains(QStringLiteral("nocturne-todo:") + todo.anchor), "todo anchor survives storage");
     check(!editor->markdownForExport().contains(QStringLiteral("nocturne-todo:"))
         && editor->markdownForExport().contains(QStringLiteral("准备项目资料")),
@@ -590,7 +735,25 @@ bool runDocumentWorkflowTests(Database& database, MainWindow& window, const QStr
         QTimer::singleShot(100, &media, [&] {
             auto* dialog = qobject_cast<QDialog*>(QApplication::activeModalWidget());
             previewOpened = dialog && dialog->windowTitle() == QStringLiteral("图片预览");
-            if (dialog) { dialog->grab().save(outputDirectory + "/Nocturne-image-preview.png"); dialog->reject(); }
+            if (dialog) {
+                dialog->grab().save(outputDirectory + "/Nocturne-image-preview.png");
+                auto* canvas = dialog->findChild<QWidget*>("imagePreviewCanvas");
+                const auto buttons = dialog->findChildren<QPushButton*>();
+                for (auto* button : buttons)
+                    if (button->text() == QStringLiteral("原始尺寸")) button->click();
+                check(canvas && canvas->size() == panorama.size(), "actual size uses the source resolution");
+                for (auto* button : buttons)
+                    if (button->text().startsWith(QStringLiteral("放大")))
+                        for (int step = 0; step < 8; ++step) button->click();
+                check(canvas && canvas->size() == panorama.size() * 4,
+                      "zoom changes the scrollable bounds up to 400 percent");
+                if (canvas) {
+                    const auto tile = canvas->grab(QRect(320, 160, 24, 24)).toImage();
+                    check(!tile.isNull() && tile.pixelColor(8, 8) == QColor(Qt::darkCyan),
+                          "zoomed image paints a clipped region from the original");
+                }
+                dialog->reject();
+            }
         });
         imageMouse(QEvent::MouseButtonPress, Qt::LeftButton);
         imageMouse(QEvent::MouseButtonRelease, Qt::NoButton);

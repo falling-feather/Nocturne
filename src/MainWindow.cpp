@@ -1,4 +1,8 @@
 #include "MainWindow.h"
+#include "StarMapView.h"
+#include "DesktopControl.h"
+#include "PdfReader.h"
+#include "PdfDocument.h"
 
 #include "BackupManager.h"
 #include "Branding.h"
@@ -8,6 +12,8 @@
 #include "FolderComboBox.h"
 #include "DocumentOutline.h"
 #include "WorkspaceStore.h"
+#include "MemoryLibrary.h"
+#include "StyleLibraryView.h"
 #include "FindBar.h"
 #include "MathSupport.h"
 #include <QPlainTextEdit>
@@ -15,6 +21,9 @@
 #include "NotebookTree.h"
 #include "DocumentImporter.h"
 #include "NocturneStyle.h"
+#include "Appearance.h"
+#include <QScopedValueRollback>
+#include <QPainter>
 #include "NocturneDialogs.h"
 #include "StickyNoteWindow.h"
 #include "WindowChrome.h"
@@ -28,12 +37,12 @@
 #include <QCloseEvent>
 #include <QColorDialog>
 #include <QComboBox>
-#include <QCryptographicHash>
 #include <QDateTime>
 #include <QDesktopServices>
 #include <QDialog>
 #include <QDialogButtonBox>
 #include <QDir>
+#include <QBuffer>
 #include <QEvent>
 #include <QFile>
 #include <QFileDialog>
@@ -51,6 +60,7 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QLocale>
 #include <QMenu>
 #include <QMenuBar>
 #include <QMessageBox>
@@ -67,6 +77,7 @@
 #include <QSettings>
 #include <QSet>
 #include <QSignalBlocker>
+#include <QShowEvent>
 #include <QSize>
 #include <QStatusBar>
 #include <QSystemTrayIcon>
@@ -76,7 +87,6 @@
 #include <QTextCursor>
 #include <QTextDocument>
 #include <QTextFragment>
-#include <QTextImageFormat>
 #include <QTextList>
 #include <QTextListFormat>
 #include <QTime>
@@ -90,6 +100,7 @@
 
 #include <algorithm>
 #include <memory>
+#include <utility>
 
 namespace {
 constexpr int kAutoSaveDelayMs = 650;
@@ -97,36 +108,34 @@ constexpr int kSearchDelayMs = 180;
 constexpr int kMaxStoredImageSide = 1800;
 constexpr int kNoteCacheMaxKiB = 24 * 1024;
 
+// Keep the divider out of the text document and the clipboard.
+class PageRule final : public QWidget {
+public:
+    using QWidget::QWidget;
+    void paintEvent(QPaintEvent*) override
+    {
+        using namespace NocturneUi;
+        QPainter painter(this);
+        const int y = height()/2;
+        if (profile().id == "reading") {
+            const int x = width()/2;
+            painter.setPen(theme().border);
+            painter.drawLine(x-69,y,x-12,y);
+            painter.drawLine(x+12,y,x+69,y);
+            painter.setRenderHint(QPainter::Antialiasing);
+            painter.setPen(Qt::NoPen);
+            painter.setBrush(theme().accent);
+            painter.drawPolygon(QPolygon({{x,y-5},{x+3,y},{x,y+5},{x-3,y}}));
+        } else if (!profile().compact) {
+            painter.fillRect(0,y,width(),1,theme().border);
+            painter.fillRect(0,y,32,1,theme().accent);
+        }
+    }
+};
+
 QHash<qint64, QString> folderPaths(const QList<FolderRecord>& folders)
 {
     return FolderComboBox::folderPaths(folders);
-}
-
-QString noteListText(const QString& title,
-                     const QString& excerpt,
-                     const QString& kind,
-                     const QDateTime& updated)
-{
-    const QString safeTitle = title.trimmed().isEmpty() ? QStringLiteral("无标题笔记") : title.trimmed();
-    QString safeExcerpt = excerpt.simplified();
-    if (safeExcerpt.isEmpty())
-        safeExcerpt = kind == QStringLiteral("sticky") ? QStringLiteral("快捷便签") : QStringLiteral("空白笔记");
-    safeExcerpt = safeExcerpt.left(42);
-    const QString time = updated.isValid()
-        ? updated.toLocalTime().toString(QStringLiteral("MM-dd  HH:mm"))
-        : QStringLiteral("刚刚");
-    const QString badge = kind == QStringLiteral("sticky") ? QStringLiteral("便签 · ") : QString();
-    return QStringLiteral("%1\n%2\n%3%4").arg(safeTitle, safeExcerpt, badge, time);
-}
-
-QByteArray htmlHash(const QString& html)
-{
-    return QCryptographicHash::hash(html.toUtf8(), QCryptographicHash::Sha256);
-}
-
-QString plainTextExcerpt(const QString& plainText)
-{
-    return plainText.simplified().left(180);
 }
 
 QString databaseErrorText(const QString& action, const QString& error)
@@ -146,19 +155,13 @@ MainWindow::MainWindow(Database* database, QWidget* parent)
     qApp->setStyle(QStringLiteral("Fusion"));
     NocturneUi::setTheme(QSettings().value(QStringLiteral("appearance/theme"),
                                           QStringLiteral("night")).toString());
+    NocturneUi::setProfile(NocturneUi::readLayout());
     m_todoRequested = QSettings().value(QStringLiteral("appearance/showTodos"), true).toBool();
     resize(1440, 900);
     setMinimumSize(920, 600);
 
-    buildUi();
-    buildWorkspaceUi();
-    buildMenus();
-    applyTheme();
-    connectSignals();
-
     buildTray();
     restoreWindowState();
-    updateAdaptiveLayout();
 
     QSettings settings;
     QKeySequence configuredSequence(
@@ -176,6 +179,10 @@ MainWindow::MainWindow(Database* database, QWidget* parent)
                                       configuredSequence,
                                       [this] { summonSticky(); },
                                       this);
+    if (!qApp->property("backgroundLaunch").toBool())
+        ensureWorkspace();
+    else
+        applyTheme();
     updateGlobalHotkeyPresentation();
     if (!m_globalHotkey->isRegistered()) {
         setStatusMessage(
@@ -184,16 +191,64 @@ MainWindow::MainWindow(Database* database, QWidget* parent)
             true);
     }
 
+    QTimer::singleShot(0, this, &MainWindow::restorePinnedStickies);
+    scheduleAutomaticBackup();
+    auto* control=new DesktopControl(this);
+    QString controlError;
+    if(!control->listen(m_database->dataDirectory(),[this](const QString& action){return maintenanceRequest(action);},&controlError))
+        setStatusMessage(QStringLiteral("后台保存退出接口未能启动：")+controlError,true);
+}
+
+void MainWindow::ensureWorkspace()
+{
+    if (m_workspaceStack || m_quitting)
+        return;
+    buildUi();
+    buildWorkspaceUi();
+    initializeCatalogUi();
+    buildMenus();
+    applyTheme();
+    connectSignals();
+    updateAdaptiveLayout();
+    updateGlobalHotkeyPresentation();
     refreshFolders();
     ensureFirstNote();
     refreshNotes();
-    refreshTodos();
-    QTimer::singleShot(0, this, &MainWindow::restorePinnedStickies);
-    scheduleAutomaticBackup();
+    if (!QSettings().contains("appearance/showTodos")) {
+        m_todoRequested = m_todoList->count() > 0;
+        updateAdaptiveLayout();
+    }
+    m_listRefreshPending = false;
+    if (!m_pendingStatus.isEmpty()) {
+        setStatusMessage(m_pendingStatus, m_pendingWarning);
+        m_pendingStatus.clear();
+    }
+    auto* indexRefresh = new QTimer(this);
+    indexRefresh->setObjectName("libraryIndexRefreshTimer");
+    m_indexRefreshTimer=indexRefresh;
+    indexRefresh->setInterval(1500);
+    connect(indexRefresh,&QTimer::timeout,this,[this,last=m_database->dataVersion()]() mutable {
+        if (!isVisible() || (m_contentSuspended&&!m_graphActive) || hasPendingEdit() || m_sourceRefresh || QApplication::activeModalWidget()) return;
+        const auto version=m_database->dataVersion();
+        if (version<0 || version==last) return;
+        last=version;
+        refreshFolders(m_folderFilter->currentData().toLongLong());
+        refreshNotes(m_currentNoteId,NotebookTree::Refresh::Preserve);
+    });
+    indexRefresh->start();
+    if (qApp->property("openStyleLibraryOnLaunch").toBool()) {
+        QSettings().remove("styles/showOnNextLaunch");
+        QTimer::singleShot(200, this, &MainWindow::showStyleLibrary);
+    }
 }
 
 MainWindow::~MainWindow()
 {
+    if (m_spaceThread) {
+        m_spaceThread->requestInterruption();
+        m_spaceThread->wait();
+        delete m_spaceThread;
+    }
     if(m_sourceRefresh){m_sourceRefresh->requestInterruption();m_sourceRefresh->wait();}
     rememberReadingPosition();
     saveCurrentNote(true);
@@ -223,23 +278,22 @@ void MainWindow::buildUi()
 
     auto* titleBar = new WindowDragArea(central, true);
     titleBar->setObjectName(QStringLiteral("appTitleBar"));
-    titleBar->setFixedHeight(52);
+    titleBar->setFixedHeight(46);
     auto* titleRow = new QHBoxLayout(titleBar);
     titleRow->setContentsMargins(0, 0, 0, 0);
     titleRow->setSpacing(0);
     auto* logoCell = new QWidget(titleBar);
     logoCell->setObjectName(QStringLiteral("logoCell"));
-    logoCell->setFixedSize(64, 52);
-    auto* logo = new QLabel(logoCell);
-    logo->setPixmap(NocturneBrand::appIcon().pixmap(36, 36));
-    logo->setGeometry(14, 8, 36, 36);
+    logoCell->setFixedSize(56, 46);
+    auto* logo = new MoonLogo(logoCell, 32);
+    logo->move(12, 7);
     titleRow->addWidget(logoCell);
-    titleRow->addSpacing(25);
+    titleRow->addSpacing(16);
     auto* brand = new QLabel(qApp->property("automationProfile").toBool()
         ? QStringLiteral("夜航 · 测试") : NocturneBrand::chineseName(), titleBar);
     brand->setObjectName(QStringLiteral("titleBrandName"));
     titleRow->addWidget(brand);
-    titleRow->addSpacing(16);
+    titleRow->addSpacing(11);
     auto* english = new QLabel(QStringLiteral("NOCTURNE"), titleBar);
     english->setObjectName(QStringLiteral("titleBrandEnglish"));
     titleRow->addWidget(english);
@@ -250,7 +304,18 @@ void MainWindow::buildUi()
     m_appMenuBar->setProperty("windowChromeInteractive", true);
     m_appMenuBar->setFixedHeight(34);
     titleRow->addWidget(m_appMenuBar, 0, Qt::AlignVCenter);
-    titleRow->addStretch();
+    titleRow->addWidget(new OrbitStrip(titleBar), 1);
+    auto* appearance = new QToolButton(titleBar);
+    appearance->setObjectName("appearanceButton");
+    appearance->setProperty("windowChromeInteractive", true);
+    appearance->setFocusPolicy(Qt::ClickFocus);
+    appearance->setText(QStringLiteral("外观"));
+    appearance->setToolTip(QStringLiteral("布局、配色与自定义 · Ctrl+,"));
+    appearance->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    setGlyph(appearance, Glyph::Palette);
+    titleRow->addWidget(appearance);
+    titleRow->addSpacing(14);
+    connect(appearance, &QToolButton::clicked, this, &MainWindow::showAppearance);
 
     auto windowButton = [titleBar, titleRow](Glyph glyph, const QString& name, const QString& tip) {
         auto* button = new QToolButton(titleBar);
@@ -259,7 +324,7 @@ void MainWindow::buildUi()
         button->setAccessibleName(tip);
         button->setProperty("windowChromeInteractive", true);
         button->setProperty("windowControl", true);
-        button->setFixedSize(46, 51);
+        button->setFixedSize(46, 45);
         button->setFocusPolicy(Qt::NoFocus);
         setGlyph(button, glyph);
         titleRow->addWidget(button);
@@ -276,10 +341,10 @@ void MainWindow::buildUi()
     row->setSpacing(0);
     auto* rail = new QFrame(content);
     rail->setObjectName(QStringLiteral("toolRail"));
-    rail->setFixedWidth(64);
+    rail->setFixedWidth(56);
     auto* railLayout = new QVBoxLayout(rail);
-    railLayout->setContentsMargins(9, 20, 9, 18);
-    railLayout->setSpacing(15);
+    railLayout->setContentsMargins(8, 16, 8, 12);
+    railLayout->setSpacing(9);
     auto railButton = [rail, railLayout](Glyph glyph, const QString& name, const QString& tip) {
         auto* button = new QToolButton(rail);
         button->setObjectName(name);
@@ -287,9 +352,8 @@ void MainWindow::buildUi()
         button->setAccessibleName(tip);
         button->setProperty("railButton", true);
         button->setProperty("iconTone", QStringLiteral("rail"));
-        button->setFixedSize(46, 46);
+        button->setFixedSize(40, 40);
         setGlyph(button, glyph);
-        button->setIconSize(QSize(23, 23));
         railLayout->addWidget(button);
         return button;
     };
@@ -300,14 +364,19 @@ void MainWindow::buildUi()
     m_stickyButton->setObjectName(QStringLiteral("secondaryButton"));
     m_stickyButton->setAccessibleName(QStringLiteral("新建桌面便签"));
     m_stickyButton->setProperty("iconTone", QStringLiteral("rail"));
-    m_stickyButton->setFixedSize(46, 46);
+    m_stickyButton->setFixedSize(40, 40);
     setGlyph(m_stickyButton, Glyph::Sticky);
     railLayout->addWidget(m_stickyButton);
     auto* collect = railButton(Glyph::Book, "collectButton", QStringLiteral("收舟入册 · Ctrl+Shift+B"));
+    auto* memoryButton=railButton(Glyph::Memory,"memoryLibraryButton",QStringLiteral("AI 资料库 · 项目航图"));
+    connect(memoryButton,&QToolButton::clicked,this,&MainWindow::showMemoryLibrary);
+    auto* stylesButton=railButton(Glyph::Image,"styleLibraryButton",QStringLiteral("前端风格库 · 网页与素材"));
+    stylesButton->setCheckable(true);
+    connect(stylesButton,&QToolButton::clicked,this,&MainWindow::showStyleLibrary);
     m_railTodoButton = railButton(Glyph::Todo, "railTodoButton", QStringLiteral("显示 / 收起待办"));
     m_railTodoButton->setCheckable(true);
     railLayout->addStretch();
-    m_themeButton = railButton(Glyph::Palette, "themeButton", QStringLiteral("切换外观 · 夜航 / 雾港 / 月白"));
+    m_themeButton = railButton(Glyph::Palette, "themeButton", QStringLiteral("快速切换布局与配色"));
     m_themeButton->setPopupMode(QToolButton::InstantPopup);
     m_settingsButton = railButton(Glyph::Settings, "settingsButton", QStringLiteral("快捷设置与本地备份"));
     m_settingsButton->setPopupMode(QToolButton::InstantPopup);
@@ -318,47 +387,61 @@ void MainWindow::buildUi()
     railLayout->addWidget(local);
     row->addWidget(rail);
 
+    m_workspaceStack = new QStackedWidget(content);
+    m_workspaceStack->setObjectName("workspaceStack");
+    auto* notesWorkspace = new QWidget;
+    notesWorkspace->setObjectName("notesWorkspace");
+    auto* noteRow = new QHBoxLayout(notesWorkspace);
+    noteRow->setContentsMargins(0, 0, 0, 0);
+    noteRow->setSpacing(0);
+    m_workspaceStack->addWidget(notesWorkspace);
+    row->addWidget(m_workspaceStack, 1);
+
     m_navigation = new NocturneGlassPanel(false, content);
     m_navigation->setObjectName(QStringLiteral("navigation"));
-    m_navigation->setFixedWidth(280);
+    m_navigation->setFixedWidth(profile().navigationWidth);
     auto* nav = new QVBoxLayout(m_navigation);
-    nav->setContentsMargins(16, 24, 16, 20);
-    nav->setSpacing(14);
+    nav->setContentsMargins(14, 16, 14, 12);
+    nav->setSpacing(9);
     auto* captionRow = new QHBoxLayout;
-    captionRow->setContentsMargins(6, 0, 6, 0);
+    captionRow->setContentsMargins(5, 0, 0, 3);
     auto* caption = new QLabel(QStringLiteral("笔记"), m_navigation);
     caption->setObjectName(QStringLiteral("sectionCaption"));
     auto* count = new QLabel(m_navigation);
     count->setObjectName(QStringLiteral("libraryCount"));
     captionRow->addWidget(caption);
     captionRow->addSpacing(8);
-    captionRow->addWidget(count);
+    captionRow->addWidget(count,0,Qt::AlignVCenter);
     captionRow->addStretch();
     nav->addLayout(captionRow);
-    m_newNoteButton = new QPushButton(QStringLiteral("  新建笔记"), m_navigation);
+    m_newNoteButton = new QPushButton(QStringLiteral("新建"), m_navigation);
     m_newNoteButton->setObjectName(QStringLiteral("primaryButton"));
+    m_newNoteButton->setAccessibleName(QStringLiteral("新建笔记"));
     m_newNoteButton->setProperty("iconTone", QStringLiteral("primary"));
-    m_newNoteButton->setMinimumHeight(40);
+    m_newNoteButton->setFixedSize(76, 32);
     m_newNoteButton->setToolTip(QStringLiteral("新建笔记 · Ctrl+N"));
     setGlyph(m_newNoteButton, Glyph::Plus);
-    auto* hintLayout = new QHBoxLayout(m_newNoteButton);
-    hintLayout->setContentsMargins(0, 0, 12, 0);
-    hintLayout->addStretch();
-    auto* shortcutHint = new QLabel(QStringLiteral("Ctrl N"), m_newNoteButton);
-    shortcutHint->setObjectName(QStringLiteral("primaryHint"));
-    shortcutHint->setAttribute(Qt::WA_TransparentForMouseEvents);
-    hintLayout->addWidget(shortcutHint);
-    nav->addWidget(m_newNoteButton);
+    captionRow->addWidget(m_newNoteButton);
 
     m_searchEdit = new QLineEdit(m_navigation);
     m_searchEdit->setObjectName(QStringLiteral("searchEdit"));
     m_searchEdit->setAccessibleName(QStringLiteral("搜索笔记"));
-    m_searchEdit->setPlaceholderText(QStringLiteral("搜索笔记…"));
+    m_searchEdit->setPlaceholderText(QStringLiteral("搜索笔记"));
     m_searchEdit->setToolTip(QStringLiteral("搜索标题与正文 · Ctrl+K"));
     m_searchEdit->setClearButtonEnabled(true);
     m_searchEdit->setMinimumHeight(36);
-    auto* searchIcon = m_searchEdit->addAction(icon(Glyph::Search), QLineEdit::LeadingPosition);
+    auto* searchIcon = m_searchEdit->addAction(QIcon(), QLineEdit::LeadingPosition);
     setGlyph(searchIcon, Glyph::Search);
+    auto* hintLayout = new QHBoxLayout(m_searchEdit);
+    hintLayout->setContentsMargins(0, 0, 10, 0);
+    hintLayout->addStretch();
+    auto* shortcutHint = new QLabel("Ctrl K", m_searchEdit);
+    shortcutHint->setObjectName("searchHint");
+    shortcutHint->setAttribute(Qt::WA_TransparentForMouseEvents);
+    hintLayout->addWidget(shortcutHint);
+    connect(m_searchEdit, &QLineEdit::textChanged, shortcutHint, [shortcutHint](const QString& text) {
+        shortcutHint->setVisible(text.isEmpty());
+    });
     nav->addWidget(m_searchEdit);
     auto* filterRow = new QHBoxLayout;
     filterRow->setSpacing(4);
@@ -375,6 +458,7 @@ void MainWindow::buildUi()
     setGlyph(m_folderManageButton, Glyph::More);
     filterRow->addWidget(m_folderFilter, 1);
     filterRow->addWidget(m_folderManageButton);
+    filterRow->setObjectName("folderFilterRow");
     nav->addLayout(filterRow);
     m_noteList = new NotebookTree(m_navigation);
     m_noteList->setObjectName(QStringLiteral("noteList"));
@@ -392,13 +476,15 @@ void MainWindow::buildUi()
     navDivider->setObjectName(QStringLiteral("separator"));
     navDivider->setFixedHeight(1);
     nav->addWidget(navDivider);
-    auto* motto = new QLabel(NocturneBrand::motto(), m_navigation);
-    motto->setObjectName(QStringLiteral("brandMotto"));
-    nav->addWidget(motto);
+    auto* extensions = new QHBoxLayout;
+    extensions->setObjectName("noteExtensions");
+    extensions->setSpacing(4);
+    nav->addLayout(extensions);
     m_noteCountLabel = new QLabel(m_navigation);
+    m_noteCountLabel->setToolTip(NocturneBrand::motto());
     m_noteCountLabel->setObjectName(QStringLiteral("noteCount"));
     nav->addWidget(m_noteCountLabel);
-    row->addWidget(m_navigation);
+    noteRow->addWidget(m_navigation);
 
     auto* editorPane = new NocturnePaperPanel(content);
     editorPane->setObjectName(QStringLiteral("editorPane"));
@@ -407,22 +493,46 @@ void MainWindow::buildUi()
     editorLayout->setSpacing(0);
     auto* documentHeader = new QFrame(editorPane);
     documentHeader->setObjectName(QStringLiteral("documentHeader"));
-    documentHeader->setFixedHeight(58);
+    documentHeader->setFixedHeight(48);
     auto* headerRow = new QHBoxLayout(documentHeader);
-    headerRow->setContentsMargins(22, 0, 22, 0);
-    headerRow->setSpacing(8);
+    headerRow->setContentsMargins(14, 0, 16, 0);
+    headerRow->setSpacing(5);
+    auto panelSwitch = [this, documentHeader, headerRow](const QString& name, const QString& tip,
+                                                        Glyph glyph, bool LayoutProfile::*field) {
+        auto* button = new QToolButton(documentHeader);
+        button->setObjectName(name);
+        button->setAccessibleName(tip);
+        button->setToolTip(tip);
+        button->setCheckable(true);
+        setGlyph(button, glyph);
+        headerRow->addWidget(button);
+        connect(button, &QToolButton::clicked, this, [this, field](bool checked) {
+            auto p = profile();
+            p.*field = checked;
+            if (field == &LayoutProfile::directory) {
+                m_searchRevealed = false;
+                m_narrowTodoOverride = false;
+            }
+            setProfile(p);
+            writeLayout(p);
+            updateAdaptiveLayout();
+        });
+        return button;
+    };
+    m_directorySwitch = panelSwitch("showNavigationButton", QStringLiteral("显示或收起笔记目录"),
+                                    Glyph::Directory, &LayoutProfile::directory);
     m_noteFolderCombo = new FolderComboBox(documentHeader);
     m_noteFolderCombo->setObjectName(QStringLiteral("noteFolderCombo"));
     m_noteFolderCombo->setToolTip(QStringLiteral("把当前笔记移动到分组"));
     m_noteFolderCombo->setFixedWidth(145);
     headerRow->addWidget(m_noteFolderCombo);
-    auto* breadcrumb = new QLabel(QStringLiteral("/  笔记"), documentHeader);
-    breadcrumb->setObjectName(QStringLiteral("mutedLabel"));
-    headerRow->addWidget(breadcrumb);
     headerRow->addStretch();
+    m_formatSwitch = panelSwitch("toggleFormatButton", QStringLiteral("显示或收起格式工具"),
+                                 Glyph::Format, &LayoutProfile::formatting);
     m_convertMathAction = new QAction(QStringLiteral("转换本文全部 LaTeX"), this);
     m_convertMathAction->setObjectName(QStringLiteral("convertAllMathAction"));
     m_convertMathAction->setIconText(QStringLiteral("转换公式"));
+    setGlyph(m_convertMathAction, Glyph::Math);
     m_convertMathAction->setToolTip(QStringLiteral("扫描整篇正文，转换公式并保留源码；可一次撤销"));
     connect(m_convertMathAction, &QAction::triggered, this, &MainWindow::convertCurrentNoteMath);
     auto* convertMathButton = new QToolButton(documentHeader);
@@ -433,6 +543,8 @@ void MainWindow::buildUi()
     m_outlineButton->setObjectName(QStringLiteral("outlineButton"));
     m_outlineButton->setText(QStringLiteral("大纲")); m_outlineButton->setCheckable(true);
     m_outlineButton->setToolTip(QStringLiteral("按标题跳转 · Ctrl+Shift+O"));
+    setGlyph(m_outlineButton, Glyph::Outline);
+    m_outlineButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     m_outlineButton->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+O")));
     headerRow->addWidget(m_outlineButton);
     m_outlineRequested = QSettings().value(QStringLiteral("navigation/showOutline"), false).toBool();
@@ -472,10 +584,10 @@ void MainWindow::buildUi()
 
     m_formatBar = new QFrame(editorPane);
     m_formatBar->setObjectName(QStringLiteral("formatBar"));
-    m_formatBar->setFixedHeight(46);
+    m_formatBar->setFixedHeight(44);
     auto* formatRow = new QHBoxLayout(m_formatBar);
-    formatRow->setContentsMargins(24, 5, 24, 5);
-    formatRow->setSpacing(3);
+    formatRow->setContentsMargins(10, 4, 10, 4);
+    formatRow->setSpacing(2);
     auto tool = [this, formatRow](const QString& text, const QString& name,
                                   const QString& tip, bool checkable = false) {
         auto* button = new QToolButton(m_formatBar);
@@ -510,6 +622,7 @@ void MainWindow::buildUi()
     for (int level = 1; level <= 6; ++level) {
         auto* action = headingMenu->addAction(QStringLiteral("H%1  标题 %1").arg(level));
         action->setObjectName(QStringLiteral("headingLevel%1").arg(level));
+        action->setProperty("noteWorkspaceAction", true);
         action->setShortcut(QKeySequence(QStringLiteral("Ctrl+Alt+%1").arg(level)));
         addAction(action);
         connect(action, &QAction::triggered, this, [this, level] { m_editor->applyHeadingLevel(level); });
@@ -526,7 +639,7 @@ void MainWindow::buildUi()
     auto* imageButton = tool("", "imageButton", QStringLiteral("插入图片 · 可直接拖入或粘贴"));
     setGlyph(imageButton, Glyph::Image);
     auto* imageTools = tool(QStringLiteral("图像"), "imageToolsButton", QStringLiteral("图片缩放与排版"));
-    imageTools->setFixedWidth(48);
+    setGlyph(imageTools, Glyph::ImageSize);
     m_imageToolsButton = imageTools;
     auto* imageMenu = new QMenu(imageTools);
     imageMenu->addAction(QStringLiteral("缩小图片"), this, [this] {
@@ -547,12 +660,28 @@ void MainWindow::buildUi()
     m_alignLeftButton = tool(QStringLiteral("左"), "alignLeftButton", QStringLiteral("靠左对齐"), true);
     m_alignCenterButton = tool(QStringLiteral("中"), "alignCenterButton", QStringLiteral("居中对齐"), true);
     m_alignRightButton = tool(QStringLiteral("右"), "alignRightButton", QStringLiteral("靠右对齐"), true);
+    setGlyph(m_alignLeftButton, Glyph::AlignLeft);
+    setGlyph(m_alignCenterButton, Glyph::AlignCenter);
+    setGlyph(m_alignRightButton, Glyph::AlignRight);
     auto* moreFormat = tool("", "moreFormatButton", QStringLiteral("待办、引用、代码、链接与 Markdown"));
     setGlyph(moreFormat, Glyph::More);
     auto* moreMenu = new QMenu(moreFormat);
+    auto* alignment = moreMenu->addMenu(QStringLiteral("段落对齐"));
+    for (auto* control : {m_alignLeftButton, m_alignCenterButton, m_alignRightButton})
+        alignment->addAction(control->toolTip(), control, &QToolButton::click);
+    imageMenu->setTitle(QStringLiteral("图片缩放与排版"));
+    moreMenu->addMenu(imageMenu);
+    auto* overflowDivider = moreMenu->addSeparator();
+    connect(moreMenu, &QMenu::aboutToShow, this, [=] {
+        const bool overflow = imageTools->isHidden();
+        imageMenu->menuAction()->setVisible(overflow);
+        alignment->menuAction()->setVisible(overflow);
+        overflowDivider->setVisible(overflow);
+    });
     auto* selectionTodo = moreMenu->addAction(QStringLiteral("选中文段设置待办"));
     selectionTodo->setObjectName(QStringLiteral("selectionTodoAction"));
     selectionTodo->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+T")));
+    selectionTodo->setProperty("noteWorkspaceAction", true);
     addAction(selectionTodo);
     connect(selectionTodo, &QAction::triggered, this, &MainWindow::setSelectionTodo);
     moreMenu->addAction(QStringLiteral("取消当前文段待办"), this, [this] { m_editor->clearSelectionTodo(); });
@@ -590,8 +719,9 @@ void MainWindow::buildUi()
     m_fontSizeCombo->setInsertPolicy(QComboBox::NoInsert);
     m_fontSizeCombo->addItems({"10", "12", "14", "16", "20", "24", "32"});
     m_fontSizeCombo->setCurrentText("12");
-    m_fontSizeCombo->setFixedWidth(70);
-    formatRow->addWidget(m_fontSizeCombo);
+    m_fontSizeCombo->setFixedSize(56,30);
+    formatRow->insertWidget(1,m_fontSizeCombo);
+    formatRow->addStretch();
     editorLayout->addWidget(m_formatBar);
 
     m_documentStack = new QStackedWidget(editorPane);
@@ -601,10 +731,10 @@ void MainWindow::buildUi()
     columnRow->setContentsMargins(0, 0, 0, 0);
     m_writingColumn = new QWidget(writingHost);
     m_writingColumn->setObjectName(QStringLiteral("writingColumn"));
-    m_writingColumn->setMaximumWidth(940);
+    m_writingColumn->setMaximumWidth(profile().writingWidth);
     m_writingLayout = new QVBoxLayout(m_writingColumn);
     m_writingLayout->setContentsMargins(48, 42, 48, 16);
-    m_writingLayout->setSpacing(12);
+    m_writingLayout->setSpacing(6);
     m_titleEdit = new QLineEdit(m_writingColumn);
     m_titleEdit->setObjectName(QStringLiteral("titleEdit"));
     m_titleEdit->setAccessibleName(QStringLiteral("笔记标题"));
@@ -613,8 +743,14 @@ void MainWindow::buildUi()
     m_writingLayout->addWidget(m_titleEdit);
     m_noteMeta = new QLabel(m_writingColumn);
     m_noteMeta->setObjectName(QStringLiteral("noteMeta"));
-    m_writingLayout->addWidget(m_noteMeta);
-    m_writingLayout->addSpacing(22);
+    auto* details = new QHBoxLayout;
+    details->setObjectName("noteDetails");
+    m_noteMeta->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    details->addWidget(m_noteMeta, 1);
+    m_writingLayout->addLayout(details);
+    auto* rule = new PageRule(m_writingColumn);
+    rule->setObjectName("pageRule");
+    m_writingLayout->addWidget(rule);
     m_editor = new NoteEditor(m_writingColumn);
     m_editor->setObjectName(QStringLiteral("noteEditor"));
     m_editor->setAccessibleName(QStringLiteral("笔记正文"));
@@ -632,10 +768,7 @@ void MainWindow::buildUi()
     emptyLayout->setContentsMargins(40, 40, 40, 60);
     emptyLayout->setSpacing(18);
     emptyLayout->addStretch();
-    auto* emptyLogo = new QLabel(empty);
-    emptyLogo->setPixmap(NocturneBrand::appIcon().pixmap(64, 64));
-    emptyLogo->setAlignment(Qt::AlignCenter);
-    emptyLayout->addWidget(emptyLogo);
+    emptyLayout->addWidget(new MoonLogo(empty,64),0,Qt::AlignHCenter);
     m_emptyHeading = new QLabel(QStringLiteral("新的灵感，还在路上"), empty);
     m_emptyHeading->setObjectName(QStringLiteral("emptyHeading"));
     m_emptyHeading->setAlignment(Qt::AlignCenter);
@@ -665,7 +798,7 @@ void MainWindow::buildUi()
 
     auto* footer = new QFrame(editorPane);
     footer->setObjectName(QStringLiteral("editorFooter"));
-    footer->setFixedHeight(42);
+    footer->setFixedHeight(34);
     auto* footerRow = new QHBoxLayout(footer);
     footerRow->setContentsMargins(25, 0, 25, 0);
     m_saveStateLabel = new QLabel(QStringLiteral("已保存"), footer);
@@ -676,18 +809,23 @@ void MainWindow::buildUi()
     m_wordCountLabel->setObjectName(QStringLiteral("wordCount"));
     footerRow->addWidget(m_wordCountLabel);
     footerRow->addSpacing(15);
-    auto* focusHint = new QLabel(QStringLiteral("F11 专注"), footer);
-    focusHint->setObjectName(QStringLiteral("mutedLabel"));
+    auto* focusHint = new QToolButton(footer);
+    focusHint->setObjectName("footerFocusButton");
+    focusHint->setToolTip(QStringLiteral("切换专注写作 · F11，Esc 返回"));
+    connect(focusHint, &QToolButton::clicked, this, &MainWindow::toggleFocusMode);
     footerRow->addWidget(focusHint);
     editorLayout->addWidget(footer);
-    row->addWidget(editorPane, 1);
+    m_catalogStack=new QStackedWidget(notesWorkspace);
+    m_catalogStack->setObjectName("catalogStack");
+    m_catalogStack->addWidget(editorPane);
+    noteRow->addWidget(m_catalogStack, 1);
 
     m_todoPane = new NocturneGlassPanel(true, content);
     m_todoPane->setObjectName(QStringLiteral("todoPane"));
     m_todoPane->setFixedWidth(260);
     auto* todos = new QVBoxLayout(m_todoPane);
-    todos->setContentsMargins(22, 27, 22, 22);
-    todos->setSpacing(16);
+    todos->setContentsMargins(18, 16, 18, 16);
+    todos->setSpacing(12);
     auto* todoHeading = new QHBoxLayout;
     auto* todoTitle = new QLabel(QStringLiteral("待办"), m_todoPane);
     todoTitle->setObjectName(QStringLiteral("panelTitle"));
@@ -698,10 +836,6 @@ void MainWindow::buildUi()
     setGlyph(closeTodo, Glyph::Close);
     todoHeading->addWidget(closeTodo);
     todos->addLayout(todoHeading);
-    auto* todoHint = new QLabel(QStringLiteral("一件一件，慢慢完成。"), m_todoPane);
-    todoHint->setObjectName(QStringLiteral("mutedLabel"));
-    todos->addWidget(todoHint);
-    todos->addSpacing(12);
     m_todoSummaryLabel = new QLabel(m_todoPane);
     m_todoSummaryLabel->setObjectName(QStringLiteral("todoSummary"));
     todos->addWidget(m_todoSummaryLabel);
@@ -735,12 +869,11 @@ void MainWindow::buildUi()
     todoInputRow->addWidget(m_todoInput, 1);
     todoInputRow->addWidget(addTodo);
     todos->addLayout(todoInputRow);
-    todos->addStretch(1);
     auto* clearTodo = new QPushButton(QStringLiteral("  清理已完成"), m_todoPane);
     clearTodo->setObjectName(QStringLiteral("quietButton"));
     setGlyph(clearTodo, Glyph::Trash);
     todos->addWidget(clearTodo);
-    row->addWidget(m_todoPane);
+    noteRow->addWidget(m_todoPane);
     shell->addWidget(content, 1);
     setCentralWidget(central);
 
@@ -772,21 +905,51 @@ void MainWindow::buildUi()
     connect(emptyCreate, &QPushButton::clicked, this, &MainWindow::createNote);
     connect(m_openStickyButton, &QToolButton::clicked, this, [this] { openSticky(m_currentNoteId); });
     connect(libraryButton, &QToolButton::clicked, this, [this, libraryButton] {
+        if (!showNotes()) return;
         libraryButton->setChecked(true);
         m_focusMode = false;
+        m_searchRevealed = !profile().directory;
         m_narrowTodoOverride = false;
         updateAdaptiveLayout();
         m_noteList->setFocus();
     });
     auto* searchShortcut = new QShortcut(QKeySequence(QStringLiteral("Ctrl+K")), this);
+    auto focusBody = [this] {
+        if (m_currentNoteId > 0 && m_bodyStack->currentWidget())
+            m_bodyStack->currentWidget()->setFocus(Qt::ShortcutFocusReason);
+    };
+    connect(m_titleEdit, &QLineEdit::returnPressed, this, focusBody);
+    connect(m_searchEdit, &QLineEdit::returnPressed, this, [this, focusBody] {
+        if (m_searchTimer->isActive())
+            refreshNotes(m_currentNoteId, NotebookTree::Refresh::Search);
+        if (!m_noteList->count() || hasPendingEdit()) return;
+        if (m_graphActive)
+            openNoteById(m_noteList->item(0)->data(Qt::UserRole).toLongLong());
+        if (m_searchRevealed) {
+            m_searchRevealed = false;
+            updateAdaptiveLayout();
+        }
+        focusBody();
+    });
     connect(searchShortcut, &QShortcut::activated, this, [this] {
+        if (m_styleLibrary && m_workspaceStack->currentWidget() == m_styleLibrary) {
+            auto* search = m_styleLibrary->findChild<QLineEdit*>("styleProjectSearch");
+            search->setFocus(); search->selectAll(); return;
+        }
+        m_searchRevealed = !profile().directory;
         m_focusMode = false; m_narrowTodoOverride = false; updateAdaptiveLayout();
         m_searchEdit->setFocus(); m_searchEdit->selectAll();
     });
     auto* escape = new QShortcut(QKeySequence(Qt::Key_Escape), this);
-    connect(escape, &QShortcut::activated, this, [this] {
+    connect(escape, &QShortcut::activated, this, [this, focusBody] {
         if (m_focusMode) toggleFocusMode();
-        else if (m_searchEdit->hasFocus()) { m_searchEdit->clear(); m_editor->setFocus(); }
+        else if (m_searchEdit->hasFocus()) {
+            m_searchEdit->clear();
+            if (m_searchTimer->isActive()) refreshNotes(m_currentNoteId, NotebookTree::Refresh::Reveal);
+            m_searchRevealed = false;
+            updateAdaptiveLayout();
+            focusBody();
+        }
     });
     updateWindowChrome();
 }
@@ -796,16 +959,29 @@ void MainWindow::buildMenus()
 {
     auto* appearanceMenu = new QMenu(QStringLiteral("外观"), this);
     appearanceMenu->setObjectName(QStringLiteral("appearanceMenu"));
-    auto* themeGroup = new QActionGroup(this);
-    const QStringList themeIds = {"night", "harbor", "moonlight"};
-    const QStringList themeNames = {QStringLiteral("夜航 · 墨蓝暖金"),
-        QStringLiteral("雾港 · 青灰银月"), QStringLiteral("月白 · 清朗纸页")};
-    for (int index = 0; index < themeIds.size(); ++index) {
-        QAction* action = appearanceMenu->addAction(themeNames.at(index));
-        action->setObjectName(QStringLiteral("theme_%1").arg(themeIds.at(index)));
-        action->setData(themeIds.at(index));
+    auto* customize = appearanceMenu->addAction(QStringLiteral("自定义外观…"), this, &MainWindow::showAppearance);
+    customize->setObjectName("appearanceSettingsAction");
+    customize->setShortcut(QKeySequence(QStringLiteral("Ctrl+,")));
+    addAction(customize);
+    appearanceMenu->addSection(QStringLiteral("布局"));
+    auto* layoutGroup = new QActionGroup(this);
+    for (const auto& id : NocturneUi::layoutIds()) {
+        auto* action = appearanceMenu->addAction(NocturneUi::layoutTitle(id));
+        action->setObjectName("layout_" + id);
+        action->setData(id);
         action->setCheckable(true);
-        action->setChecked(themeIds.at(index) == NocturneUi::theme().id);
+        layoutGroup->addAction(action);
+        m_layoutActions.append(action);
+        connect(action, &QAction::triggered, this, [this, id] { chooseLayout(id); });
+    }
+    appearanceMenu->addSection(QStringLiteral("配色"));
+    auto* themeGroup = new QActionGroup(this);
+    for (const auto& palette : NocturneUi::availableThemes()) {
+        QAction* action = appearanceMenu->addAction(palette.name);
+        action->setObjectName(QStringLiteral("theme_%1").arg(palette.id));
+        action->setData(palette.id);
+        action->setCheckable(true);
+        action->setChecked(palette.id == NocturneUi::theme().id);
         themeGroup->addAction(action);
         m_themeActions.append(action);
         connect(action, &QAction::triggered, this, [this, action] { chooseTheme(action->data().toString()); });
@@ -823,6 +999,9 @@ void MainWindow::buildMenus()
     settingsMenu->addAction(QStringLiteral("唤笺快捷键…"), this, &MainWindow::configureGlobalHotkey);
     settingsMenu->addAction(QStringLiteral("立即备份本地资料"), this, [this] { startBackup(false); });
     settingsMenu->addAction(QStringLiteral("打开备份目录"), this, &MainWindow::openBackupDirectory);
+    auto* spaceAction = settingsMenu->addAction(QStringLiteral("存储空间…"), this, &MainWindow::showStorageSpace);
+    spaceAction->setObjectName("storageSpaceAction");
+    settingsMenu->addAction(QStringLiteral("资料目录与迁移…"), this, &MainWindow::showStorageSettings);
     m_settingsButton->setMenu(settingsMenu);
 
     auto* fileMenu = m_appMenuBar->addMenu(QStringLiteral("文件(&F)"));
@@ -840,18 +1019,23 @@ void MainWindow::buildMenus()
     QAction* backupAction = fileMenu->addAction(QStringLiteral("立即备份本地资料"));
     backupAction->setObjectName(QStringLiteral("manualBackupAction"));
     QAction* openBackupAction = fileMenu->addAction(QStringLiteral("打开备份目录"));
+    fileMenu->addAction(spaceAction);
     fileMenu->addAction(QStringLiteral("打开当前资料目录"), this, [this] {
         QDesktopServices::openUrl(QUrl::fromLocalFile(m_database->dataDirectory()));
     });
     openBackupAction->setObjectName(QStringLiteral("openBackupDirectoryAction"));
+    auto* storageAction = fileMenu->addAction(QStringLiteral("资料目录与迁移…"), this, &MainWindow::showStorageSettings);
+    storageAction->setObjectName("storageSettingsAction");
     fileMenu->addSeparator();
     QAction* renameAction = fileMenu->addAction(QStringLiteral("重命名当前笔记"));
     renameAction->setShortcut(QKeySequence(Qt::Key_F2));
     QAction* deleteAction = fileMenu->addAction(QStringLiteral("移到回收站"));
+    deleteAction->setObjectName("deleteNoteAction");
     deleteAction->setShortcut(QKeySequence::Delete);
     auto* recoveryAction=fileMenu->addAction(QStringLiteral("恢复中心…"),this,&MainWindow::showRecovery);recoveryAction->setObjectName("recoveryAction");
     fileMenu->addSeparator();
     QAction* quitAction = fileMenu->addAction(QStringLiteral("退出夜航"));
+    quitAction->setObjectName("quitApplicationAction");
     quitAction->setShortcut(QKeySequence::Quit);
 
     auto* editMenu=m_appMenuBar->addMenu(QStringLiteral("编辑(&E)"));
@@ -870,9 +1054,15 @@ void MainWindow::buildMenus()
     stickyAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+N")));
 
     auto* manageMenu = m_appMenuBar->addMenu(QStringLiteral("管理(&M)"));
+    auto* stylesAction=manageMenu->addAction(QStringLiteral("前端风格库 · 网页与素材…"),this,&MainWindow::showStyleLibrary);
+    stylesAction->setObjectName("styleLibraryAction");
+    auto* memoryAction=manageMenu->addAction(QStringLiteral("AI 资料库 · 项目航图…"),this,&MainWindow::showMemoryLibrary);
+    memoryAction->setObjectName("memoryLibraryAction");
     auto* aiAction=manageMenu->addAction(QStringLiteral("AI 交接与 MCP…"),this,&MainWindow::showAiHandoff);aiAction->setObjectName("aiHandoffAction");
     auto* templates=manageMenu->addAction(QStringLiteral("笔记模板…"),this,&MainWindow::showTemplates);templates->setObjectName("templatesAction");
     auto* sourceRefresh=manageMenu->addAction(QStringLiteral("刷新外部目录"),this,&MainWindow::refreshLinkedFolders);sourceRefresh->setObjectName("refreshSourcesAction");
+    auto* refreshReport=manageMenu->addAction(QStringLiteral("查看最近刷新明细…"),this,&MainWindow::showRefreshChanges);
+    refreshReport->setObjectName("refreshChangesAction");refreshReport->setEnabled(false);
     QAction* collectAction = manageMenu->addAction(QStringLiteral("收舟入册…"));
     collectAction->setObjectName(QStringLiteral("collectStickiesAction"));
     collectAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+B")));
@@ -893,7 +1083,8 @@ void MainWindow::buildMenus()
                                  QStringLiteral("%1　全局新建桌面便签\n"
                                                 "Ctrl+Shift+N　窗口内新建桌面便签\n"
                                                 "Ctrl+N　　　新建笔记\n"
-                                                "Ctrl+K　　　搜索笔记\n"
+                                                "Ctrl+K　　　搜索笔记，回车打开结果\n"
+                                                "标题回车　　进入正文\n"
                                                 "F11 / Esc　　进入 / 退出专注\n"
                                                 "Ctrl+O　　　导入文档\n"
                                                 "Ctrl+Shift+I　插入图片\n"
@@ -909,10 +1100,11 @@ void MainWindow::buildMenus()
         NocturneDialogs::information(
             this,
             QStringLiteral("夜航备份与恢复"),
-            QStringLiteral("夜航每天最多自动备份一次，并分别保留最近 7 份自动备份和 10 份手动备份。\n\n"
-                           "每份备份都包含 notebook.sqlite3、attachments 文件夹和 backup.json 校验清单。\n\n"
-                           "恢复前请先完全退出夜航，再把所选备份中的数据库与附件复制回夜航数据目录。"
-                           "建议先保留当前数据；也可以从“文件 → 打开备份目录”检查备份。"));
+            QStringLiteral("自动备份每天最多一次，保留最近 %1 份。手动备份时保留最近 %2 份手动及更新备份。程序更新前只新增备份，不清理旧档。\n\n"
+                           "每份备份包含数据库、清单，以及已有的附件与文档、网页副本。仅关联的外部原件需另行保存。\n\n"
+                           "在“文件 → 恢复中心”选取备份中的 notebook.sqlite3 可恢复单篇笔记。"
+                           "在“文件 → 存储空间”可查看占用并尝试无损压缩。")
+                .arg(BackupManager::AutomaticRetention).arg(BackupManager::ManualRetention));
     });
 
     connect(newAction, &QAction::triggered, this, &MainWindow::createNote);
@@ -928,6 +1120,11 @@ void MainWindow::buildMenus()
     connect(collectAction, &QAction::triggered, this, &MainWindow::collectStickies);
     connect(hotkeyAction, &QAction::triggered, this, &MainWindow::configureGlobalHotkey);
     connect(newFolderAction, &QAction::triggered, this, &MainWindow::createFolder);
+    for (auto* action : editMenu->actions()) action->setProperty("noteWorkspaceAction", true);
+    for (auto* action : insertMenu->actions())
+        if (action != stickyAction) action->setProperty("noteWorkspaceAction", true);
+    for (auto* action : { exportAction, renameAction, deleteAction, newFolderAction })
+        action->setProperty("noteWorkspaceAction", true);
     connect(renameFolderAction, &QAction::triggered, this, &MainWindow::renameSelectedFolder);
     connect(deleteFolderAction, &QAction::triggered, this, &MainWindow::deleteSelectedFolder);
 }
@@ -988,20 +1185,32 @@ void MainWindow::updateGlobalHotkeyPresentation()
 
 void MainWindow::applyTheme()
 {
-    NocturneUi::applyPalette();
-    qApp->setStyleSheet(NocturneUi::styleSheet());
-    qApp->setFont(QFont(NocturneUi::sansFamily(), 10));
+    const QScopedValueRollback<bool> styling(m_loadingNote, true);
+    // Layout-only previews do not invalidate formula caches or rehighlight long documents.
+    const bool recolor = m_editorTheme != NocturneUi::theme().id;
+    if (recolor) NocturneUi::applyPalette();
+    const auto styleSheet = NocturneUi::styleSheet();
+    if (qApp->styleSheet() != styleSheet)
+        qApp->setStyleSheet(styleSheet);
+    if (recolor) qApp->setFont(QFont(NocturneUi::sansFamily(), 10));
     for (QWidget* window : QApplication::topLevelWidgets()) {
-        NocturneUi::refreshIcons(window);
+        if (recolor) NocturneUi::refreshIcons(window);
         window->update();
     }
-    if (m_editor) {
+    if (m_editor && recolor) {
         // Theme changes only repaint; never mark an existing note dirty.
         const QSignalBlocker blocker(m_editor);
         m_editor->refreshTheme();
+        m_editorTheme = NocturneUi::theme().id;
     }
     updateWindowChrome();
     if (m_noteList) m_noteList->refreshTheme();
+    if (m_todoList) m_todoList->doItemsLayout();
+    for (QAction* action : m_themeActions)
+        action->setChecked(action->data().toString() == NocturneUi::theme().id);
+    for (QAction* action : m_layoutActions)
+        action->setChecked(action->data().toString() == NocturneUi::profile().id);
+    updateAdaptiveLayout();
 }
 
 void MainWindow::chooseTheme(const QString& id)
@@ -1010,26 +1219,28 @@ void MainWindow::chooseTheme(const QString& id)
     NocturneUi::setTheme(id);
     QSettings().setValue(QStringLiteral("appearance/theme"), NocturneUi::theme().id);
     applyTheme();
-    for (QAction* action : m_themeActions) {
-        const QSignalBlocker blocker(action);
-        action->setChecked(action->data().toString() == NocturneUi::theme().id);
-    }
 }
 
 void MainWindow::toggleFocusMode()
 {
     m_focusMode = !m_focusMode;
     updateAdaptiveLayout();
-    m_editor->setFocus();
+    if (m_workspaceStack->currentIndex() == 0 && m_bodyStack->currentWidget())
+        m_bodyStack->currentWidget()->setFocus();
 }
 
 void MainWindow::toggleTodoPanel()
 {
+    if (!showNotes()) return;
     if (m_focusMode) m_focusMode = false;
     const bool opening = !m_todoPane->isVisible();
-    m_todoRequested = opening;
+    if (NocturneUi::profile().id == "reading") {
+        m_readingTodos = opening;
+    } else {
+        m_todoRequested = opening;
+        QSettings().setValue(QStringLiteral("appearance/showTodos"), opening);
+    }
     m_narrowTodoOverride = opening && width() < 1200;
-    QSettings().setValue(QStringLiteral("appearance/showTodos"), m_todoRequested);
     updateAdaptiveLayout();
     if (opening) m_todoInput->setFocus();
 }
@@ -1037,17 +1248,65 @@ void MainWindow::toggleTodoPanel()
 void MainWindow::updateAdaptiveLayout()
 {
     if (!m_navigation || !m_todoPane || !m_formatBar) return;
+    const auto& p = NocturneUi::profile();
+    const bool reading = p.id == "reading";
+    const bool desk = p.id == "desk";
     const bool narrow = width() < 1200;
-    const bool showTodo = !m_focusMode && m_todoRequested && (!narrow || m_narrowTodoOverride)
+    const bool writingFocus = m_focusMode && m_workspaceStack->currentIndex() == 0 && !m_graphActive;
+    if (auto* header = findChild<QFrame*>("documentHeader"))
+        header->setVisible(!writingFocus);
+    if (m_metadataButton) m_metadataButton->setVisible(!writingFocus);
+    if (auto* focusHint = findChild<QToolButton*>("footerFocusButton"))
+        focusHint->setText(writingFocus ? QStringLiteral("退出专注  Esc") : QStringLiteral("专注  F11"));
+    const bool showTodo = m_workspaceStack->currentIndex() == 0 && !m_focusMode && !m_graphActive
+        && (reading ? m_readingTodos : m_todoRequested) && (!narrow || m_narrowTodoOverride)
         && (!m_outlineRequested || width() >= 1500);
-    if (m_outline) m_outline->setVisible(m_outlineRequested && m_currentNoteId > 0);
+    if (m_outline) m_outline->setVisible(m_outlineRequested && m_currentNoteId > 0
+                                        && !(m_linkedSource && m_linkedSource->sourceKind=="pdf"));
     if (m_outlineButton) m_outlineButton->setChecked(m_outlineRequested);
-    if (auto* formulaButton = findChild<QToolButton*>(QStringLiteral("formulaButton")))
-        formulaButton->setVisible(width() >= 1080 && (!m_outlineRequested || width() >= 1400));
-    m_navigation->setFixedWidth(width() < 1080 ? 242 : 280);
-    m_navigation->setVisible(!m_focusMode && width() >= 900 && !(narrow && showTodo));
+    m_navigation->setFixedWidth(width() < 1080 ? 242 : p.navigationWidth);
+    auto* filters = m_navigation->findChild<QWidget*>("metadataFilterBar");
+    const int reserve = (filters && !filters->isHidden()) ? 680 : 554;
+    const int available = qMin(height() - reserve, qRound(m_navigation->width() * .72));
+    const int scenery = p.landscape > 0 && available >= 82 ? available : 0;
+    const int inset = p.compact || m_navigation->width() < 260 ? 10 : 16;
+    m_navigation->layout()->setContentsMargins(inset, p.compact ? 10 : 18, inset, scenery + 12);
+    m_navigation->layout()->setSpacing(p.compact ? 5 : 9);
+    m_navigation->setLandscapeHeight(scenery);
+    if (m_styleLibrary) {
+        m_styleLibrary->setNavigationWidth(m_navigation->width());
+        m_styleLibrary->setNavigationVisible(!m_focusMode);
+    }
+    const bool navigation = !m_focusMode && (p.directory || m_searchRevealed || m_graphActive)
+        && !(narrow && showTodo);
+    const bool railVisible = !writingFocus && (!reading || navigation || m_workspaceStack->currentIndex()!=0);
+    if (auto* rail = findChild<QFrame*>("toolRail"))
+        rail->setVisible(railVisible);
+    m_navigation->setVisible(navigation);
+    m_directorySwitch->setChecked(navigation);
+    const int editorWidth = width() - (railVisible ? 56 : 0) - (navigation ? m_navigation->width() : 0)
+        - (showTodo ? m_todoPane->width() : 0);
+    const bool compactTools = editorWidth < 678;
+    for (auto* button : {m_focusButton, m_outlineButton, m_todoToggleButton, m_openStickyButton})
+        button->setToolButtonStyle(compactTools || reading ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon);
+    m_noteFolderCombo->setFixedWidth(compactTools ? 110 : 145);
+    if (auto* convert = findChild<QToolButton*>("convertAllMathButton"))
+        convert->setVisible(!compactTools);
+    if (auto* formulaButton = findChild<QToolButton*>("formulaButton"))
+        formulaButton->setVisible(editorWidth >= 700);
+    if (auto* images = findChild<QToolButton*>("imageToolsButton"))
+        images->setVisible(!compactTools);
+    for (auto* button : {m_alignLeftButton, m_alignCenterButton, m_alignRightButton})
+        button->setVisible(!compactTools);
     m_todoPane->setVisible(showTodo);
-    m_formatBar->setVisible(!m_focusMode);
+    auto* layout = qobject_cast<QVBoxLayout*>(m_formatBar->parentWidget()->layout());
+    const int index = desk ? 1 : 2;
+    if (layout->indexOf(m_formatBar) != index) {
+        layout->removeWidget(m_formatBar);
+        layout->insertWidget(index, m_formatBar, 0, desk ? Qt::Alignment() : Qt::AlignHCenter);
+    }
+    m_formatSwitch->setChecked(p.formatting);
+    m_formatBar->setVisible(!m_focusMode && p.formatting && m_formatBar->isEnabled());
     const QSignalBlocker focusBlocker(m_focusButton);
     const QSignalBlocker todoBlocker(m_todoToggleButton);
     const QSignalBlocker railBlocker(m_railTodoButton);
@@ -1060,9 +1319,28 @@ void MainWindow::updateAdaptiveLayout()
         m_focusAction->setChecked(m_focusMode);
     }
     if (m_writingLayout) {
-        const int margin = narrow && !m_focusMode ? 32 : 48;
-        m_writingLayout->setContentsMargins(margin, m_focusMode ? 60 : 42, margin, 16);
+        m_writingColumn->setMaximumWidth(p.writingWidth);
+        const int margin = editorWidth < 680 || p.compact ? 28 : 54;
+        const int top = height() < 720 ? 16 : reading || m_focusMode ? 64 : p.compact ? 18 : 38;
+        m_writingLayout->setContentsMargins(margin, top, margin, 12);
+        m_writingLayout->setSpacing(p.compact ? 3 : 6);
+        m_titleEdit->setAlignment(reading ? Qt::AlignHCenter : Qt::AlignLeft);
+        m_titleEdit->setMinimumHeight(p.compact ? 42 : 54);
+        alignNoteDetails();
+        if (auto* rule = m_writingColumn->findChild<QWidget*>("pageRule")) {
+            rule->setFixedHeight(p.compact ? 7 : reading ? 28 : 20);
+            rule->update();
+        }
     }
+}
+
+void MainWindow::alignNoteDetails()
+{
+    const bool center = NocturneUi::profile().id == "reading";
+    const int left = center && m_metadataButton && !m_metadataButton->isHidden()
+        ? m_metadataButton->sizeHint().width()+6 : 0;
+    m_noteMeta->setContentsMargins(left,0,0,0);
+    m_noteMeta->setAlignment((center ? Qt::AlignHCenter : Qt::AlignLeft) | Qt::AlignVCenter);
 }
 
 void MainWindow::resizeEvent(QResizeEvent* event)
@@ -1071,32 +1349,53 @@ void MainWindow::resizeEvent(QResizeEvent* event)
     updateAdaptiveLayout();
 }
 
+void MainWindow::updateWordCount()
+{
+    if (m_linkedSource && m_linkedSource->sourceKind == "pdf") {
+        m_wordCountLabel->setText(QStringLiteral("PDF · 只读"));
+        return;
+    }
+    const auto* document = m_bodyStack->currentWidget() == m_sourceEditor
+        ? m_sourceEditor->document() : m_editor->document();
+    m_wordCountLabel->setText(m_currentNoteId > 0
+        ? QStringLiteral("%1 字符").arg(qMax(0, document->characterCount() - 1))
+        : QString());
+}
+
 void MainWindow::updateDocumentInfo()
 {
+    updateMetadataButton();
     if (!m_editor || !m_noteMeta) return;
+    alignNoteDetails();
     const bool exists = m_currentNoteId > 0;
-    m_outlineButton->setEnabled(exists);
-    m_convertMathAction->setEnabled(exists && m_currentNoteKind != QStringLiteral("sticky"));
-    m_outline->setVisible(exists && m_outlineRequested);
-    m_wordCountLabel->setText(exists
-        ? QStringLiteral("%1 字符").arg(qMax(0, m_editor->document()->characterCount() - 1))
-        : QString());
+    const bool pdf=m_linkedSource&&m_linkedSource->sourceKind=="pdf";
+    m_outlineButton->setEnabled(exists&&!pdf);
+    m_convertMathAction->setEnabled(exists && m_workspaceStack->currentIndex() == 0
+        && m_currentNoteKind != QStringLiteral("sticky")&&!pdf);
+    m_outline->setVisible(exists && m_outlineRequested&&!pdf);
+    updateWordCount();
     m_noteMeta->setText(exists
         ? QStringLiteral("%1  ·  %2").arg(
             m_currentCreatedAt.toLocalTime().toString(QStringLiteral("yyyy年M月d日")),
             m_noteFolderCombo->currentText())
         : QString());
     m_openStickyButton->setVisible(exists && m_currentNoteKind == QStringLiteral("sticky"));
-    m_formatBar->setEnabled(exists && m_currentNoteKind != QStringLiteral("sticky") && !m_linkedSource);
+    if(auto* find=findChild<QAction*>("findNoteAction"))find->setEnabled(exists&&!pdf);
+    if(auto* replace=findChild<QAction*>("replaceNoteAction"))replace->setEnabled(exists&&!pdf);
+    const bool rich = exists && m_currentNoteKind != QStringLiteral("sticky") && !m_linkedSource;
+    m_formatSwitch->setEnabled(rich);
+    m_formatBar->setEnabled(rich);
+    m_formatBar->setVisible(rich && !m_focusMode && NocturneUi::profile().formatting);
     if(m_sourceBar)m_sourceBar->setVisible(exists && m_linkedSource.has_value());
     m_noteFolderCombo->setEnabled(exists);
     m_documentStack->setCurrentIndex(exists ? 0 : 1);
     if (!exists) {
         const bool searching = !m_searchEdit->text().trimmed().isEmpty();
-        m_emptyHeading->setText(searching ? QStringLiteral("暂未找到这段文字") : QStringLiteral("新的灵感，还在路上"));
-        m_emptyHint->setText(searching ? QStringLiteral("试试更短的关键词，或清空搜索看看其他笔记。")
+        const bool filtered=m_metadataFilter.active()||m_viewMode!="all";
+        m_emptyHeading->setText(filtered?QStringLiteral("当前筛选下暂无笔记"):searching ? QStringLiteral("暂未找到这段文字") : QStringLiteral("新的灵感，还在路上"));
+        m_emptyHint->setText(filtered?QStringLiteral("可以切换全部阶段、全部用途，或调整目录和关键词。"):searching ? QStringLiteral("试试更短的关键词，或清空搜索看看其他笔记。")
                                        : QStringLiteral("这里还是空白。写下第一句，让念头在此靠岸。"));
-        m_saveStateLabel->setText(searching ? QStringLiteral("没有匹配的笔记") : QStringLiteral("准备好，开始记录"));
+        m_saveStateLabel->setText(searching||filtered ? QStringLiteral("没有匹配的笔记") : QStringLiteral("准备好，开始记录"));
     }
 }
 
@@ -1126,7 +1425,7 @@ void MainWindow::connectSignals()
     connect(m_newNoteButton, &QPushButton::clicked, this, &MainWindow::createNote);
     connect(m_stickyButton, &QPushButton::clicked, this, &MainWindow::summonSticky);
     connect(m_saveTimer, &QTimer::timeout, this, [this] { saveCurrentNote(); });
-    connect(m_searchTimer, &QTimer::timeout, this, [this] { refreshNotes(m_currentNoteId); });
+    connect(m_searchTimer, &QTimer::timeout, this, [this] { refreshNotes(m_currentNoteId,NotebookTree::Refresh::Search); });
 
     connect(m_searchEdit, &QLineEdit::textChanged, this, [this] { m_searchTimer->start(); });
     connect(m_folderFilter, &QComboBox::currentIndexChanged, this, [this] {
@@ -1176,17 +1475,21 @@ void MainWindow::connectSignals()
                 if (id != m_currentNoteId) {
                     if(!saveCurrentNote()){
                         QSignalBlocker blocker(m_noteList);
-                        for(int row=0;row<m_noteList->count();++row)if(m_noteList->item(row)->data(Qt::UserRole).toLongLong()==m_currentNoteId){m_noteList->setCurrentRow(row,false);break;}
+                        m_noteList->setCurrentRow(m_noteList->rowForNote(m_currentNoteId), false);
                         return;
                     }
-                    loadNote(id);
+                    loadNote(id, true);
                 }
             });
     connect(m_noteList, &QTreeWidget::customContextMenuRequested,
             this, &MainWindow::showNoteContextMenu);
 
-    connect(m_titleEdit, &QLineEdit::textChanged, this, [this] { scheduleSave(); });
-    connect(m_editor, &QTextEdit::textChanged, this, [this] { scheduleSave(); updateDocumentInfo(); });
+    connect(m_titleEdit, &QLineEdit::textChanged, this, [this] { scheduleSave(Edit::Title); });
+    connect(m_editor, &QTextEdit::textChanged, this, [this] {
+        if (m_loadingNote || m_currentNoteId <= 0) return;
+        scheduleSave();
+        updateWordCount();
+    });
     connect(m_editor, &QTextEdit::currentCharFormatChanged, this,
             [this](const QTextCharFormat&) { updateFormatControls(); });
     connect(m_editor, &QTextEdit::cursorPositionChanged, this, &MainWindow::updateFormatControls);
@@ -1201,7 +1504,7 @@ void MainWindow::connectSignals()
 
     connect(m_todoInput, &QLineEdit::returnPressed, this, &MainWindow::addTodo);
     connect(m_todoList, &QListWidget::itemChanged, this, [this](QListWidgetItem* item) {
-        if (m_loadingTodos || !item)
+        if (!item)
             return;
         QString error;
         const qint64 id = item->data(Qt::UserRole).toLongLong();
@@ -1232,7 +1535,7 @@ void MainWindow::restoreWindowState()
 void MainWindow::ensureFirstNote()
 {
     QString error;
-    if (!m_database->listNoteSummaries(QString(), &error).isEmpty())
+    if (m_database->hasActiveNotes(&error))
         return;
     if (!error.isEmpty()) {
         setStatusMessage(databaseErrorText(QStringLiteral("读取笔记失败"), error), true);
@@ -1248,7 +1551,7 @@ void MainWindow::ensureFirstNote()
         "<ul><li>按 <b>Ctrl+N</b> 新建笔记，用 <b>Ctrl+K</b> 寻找文字；</li>"
         "<li>按 <b>%1</b>，随时记下一枚桌面便签；</li>"
         "<li>按 <b>F11</b> 进入专注，留一整页给此刻的想法；</li>"
-        "<li>点左下角的调色盘，在夜航、雾港、月白之间切换。</li></ul>"
+        "<li>点左下角的调色盘，选择夜航、雾港、月白或星海。</li></ul>"
         "<p>文字会自动保存在本机。图片也可以直接粘贴或拖入。</p>"
         "<p><i>不必急着抵达。写下来，就是一次出发。</i></p>")
                              .arg(hotkey);
@@ -1259,62 +1562,29 @@ void MainWindow::ensureFirstNote()
         setStatusMessage(databaseErrorText(QStringLiteral("创建欢迎笔记失败"), error), true);
 }
 
-void MainWindow::refreshNotes(qint64 preferredId)
+void MainWindow::refreshNotes(qint64 preferredId, NotebookTree::Refresh mode)
 {
-    if (m_dirty && !saveCurrentNote())
+    m_searchTimer->stop();
+    if (auto* hint = m_searchEdit->findChild<QLabel*>("searchHint"))
+        hint->setVisible(m_searchEdit->text().isEmpty());
+    if (hasPendingEdit() && !saveCurrentNote())
         return;
 
-    QString error;
-    QList<NoteSummary> notes = m_database->listNoteSummaries(
-        m_searchEdit->text().trimmed(), &error, m_folderFilter->currentData().toLongLong());
-    QHash<qint64,NoteActivity> activity;
-    for(const auto& item:WorkspaceStore(*m_database).activities())activity.insert(item.noteId,item);
-    if(m_viewMode=="pinned")notes.erase(std::remove_if(notes.begin(),notes.end(),[&](const NoteSummary& note){return !activity.value(note.id).pinned;}),notes.end());
-    if(m_viewMode=="recent"){
-        notes.erase(std::remove_if(notes.begin(),notes.end(),[&](const NoteSummary& note){return !activity.value(note.id).openedAt.isValid();}),notes.end());
-        std::stable_sort(notes.begin(),notes.end(),[&](const NoteSummary& a,const NoteSummary& b){return activity.value(a.id).openedAt>activity.value(b.id).openedAt;});
-        if(notes.size()>100)notes=notes.mid(0,100);
+    if (m_contentSuspended && (!isVisible() || isMinimized())) {
+        m_listRefreshPending = true;
+        return;
     }
-    if (!error.isEmpty()) {
+    QString error;
+    if (!rebuildCatalog(mode, &error)) {
         setStatusMessage(databaseErrorText(QStringLiteral("读取笔记失败"), error), true);
         return;
     }
-
-    QSignalBlocker blocker(m_noteList);
-    m_noteList->rebuildFolders(m_database->listFolders());
-    int selectedRow = -1;
-    for (int index = 0; index < notes.size(); ++index) {
-        const NoteSummary& note = notes.at(index);
-        const QString safeTitle = note.title.trimmed().isEmpty()
-            ? QStringLiteral("无标题笔记")
-            : note.title.trimmed();
-        const int folderIndex = m_noteFolderCombo->findData(note.folderId);
-        const QString groupName = folderIndex >= 0
-            ? m_noteFolderCombo->itemText(folderIndex)
-            : QStringLiteral("未分组");
-        const QString time = note.updatedAt.isValid()
-            ? note.updatedAt.toLocalTime().toString(QStringLiteral("MM-dd  HH:mm"))
-            : QStringLiteral("刚刚");
-        auto* item = m_noteList->addNote(
-            (activity.value(note.id).pinned?QStringLiteral("★ "):QString())+noteListText(note.title, note.excerpt, note.kind, note.updatedAt), note.folderId);
-        item->setData(Qt::UserRole, note.id);
-        item->setData(Qt::UserRole + 1, note.bodyRevision);
-        item->setData(Qt::UserRole + 2, note.contentHash);
-        item->setData(Qt::UserRole + 3, note.folderId);
-        item->setData(Qt::UserRole + 4, note.kind);
-        item->setData(NocturneUi::NoteTitleRole, safeTitle);
-        item->setData(NocturneUi::NoteExcerptRole, note.excerpt);
-        item->setData(NocturneUi::NoteGroupRole, groupName);
-        item->setData(NocturneUi::NoteTimeRole, time);
-        item->setData(NocturneUi::NoteKindRole, note.kind);
-        item->setSizeHint(QSize(0, 34));
-        if (note.id == preferredId || (preferredId < 0 && note.id == m_currentNoteId))
-            selectedRow = index;
+    if (m_graphActive) {
+        refreshStarMap();
+        updateDocumentInfo();
+        return;
     }
-    m_noteList->finishRebuild(!m_searchEdit->text().trimmed().isEmpty());
-    m_noteCountLabel->setText(QStringLiteral("本地存储 · %1 篇笔记").arg(notes.size()));
-    findChild<QLabel*>(QStringLiteral("libraryCount"))->setText(QString::number(notes.size()));
-
+    const auto& notes = m_noteList->summaries();
     if (notes.isEmpty()) {
         m_currentNoteId = -1;
         m_currentFolderId = Database::UnfiledFolder;
@@ -1330,27 +1600,56 @@ void MainWindow::refreshNotes(qint64 preferredId)
         selectCurrentFolderInEditor();
         m_loadingNote = false;
         updateDocumentInfo();
+        refreshTodos();
         return;
     }
 
-    if (selectedRow < 0)
-        selectedRow = 0;
-    m_noteList->setCurrentRow(selectedRow, preferredId > 0 || !m_searchEdit->text().trimmed().isEmpty());
-    const qint64 selectedId = m_noteList->currentItem()->data(Qt::UserRole).toLongLong();
-    const int selectedRevision = m_noteList->currentItem()->data(Qt::UserRole + 1).toInt();
-    if (selectedId != m_currentNoteId || selectedRevision != m_currentBodyRevision)
-        loadNote(selectedId);
+    const auto selectedId = preferredId < 0 ? m_currentNoteId : preferredId;
+    const int selectedRow = qMax(0, m_noteList->rowForNote(selectedId));
+    const QSignalBlocker blocker(m_noteList);
+    m_noteList->setCurrentRow(selectedRow, mode == NotebookTree::Refresh::Reveal
+        || (mode == NotebookTree::Refresh::Search && !m_searchEdit->text().trimmed().isEmpty()));
+    const auto& selected = notes.at(selectedRow);
+    if (m_contentSuspended || selected.id != m_currentNoteId
+        || selected.bodyRevision != m_currentBodyRevision || selected.contentHash != m_currentContentHash) {
+        loadNote(selected.id);
+        return;
+    }
+    // A rename or folder move does not increment the body revision. Refresh
+    // metadata in place without rebuilding the editor or losing undo history.
+    if (selected.folderId != m_currentFolderId) {
+        if (m_treeFolderId == m_currentFolderId) m_treeFolderId = selected.folderId;
+        m_currentFolderId = selected.folderId;
+        selectCurrentFolderInEditor();
+    }
+    if (m_titleEdit->text() != selected.title) {
+        const QSignalBlocker titleBlocker(m_titleEdit);
+        m_titleEdit->setText(selected.title);
+    }
     updateDocumentInfo();
+    refreshTodos();
 }
 
-void MainWindow::loadNote(qint64 noteId)
+void MainWindow::loadNote(qint64 noteId, bool selectingFromList)
 {
-    if (m_dirty && (noteId == m_currentNoteId || !saveCurrentNote())) return;
+    if(m_graphActive)leaveStarMap();
+    if (hasPendingEdit() && (noteId == m_currentNoteId || !saveCurrentNote())) return;
     rememberReadingPosition();
+    m_contentSuspended = false;
     m_sourceLoadError.clear();
     m_linkedSource = m_database->linkedSource(noteId, &m_sourceLoadError);
     m_sourceSnapshot.reset();
-    if (m_linkedSource) {
+    if(m_linkedSource&&m_linkedSource->sourceKind=="pdf"){
+        const auto pdf=PdfDocument::inspect(m_linkedSource->sourcePath,&m_sourceLoadError);
+        if(pdf&&pdf->hash!=m_linkedSource->sourceHash){
+            QString html,plain;PdfDocument::describe(*pdf,&html,&plain);
+            const auto current=m_database->note(noteId,&m_sourceLoadError);bool skipped=false;
+            if(current&&m_database->linkNote(pdf->path,pdf->hash,"pdf",current->title,html,plain,current->folderId,&skipped,&m_sourceLoadError)){
+                m_noteCache.remove(noteId);m_linkedSource=m_database->linkedSource(noteId);
+            }
+        }
+    }
+    if (m_linkedSource&&m_linkedSource->sourceKind!="pdf") {
         m_sourceSnapshot = SourceFile::read(m_linkedSource->sourcePath, &m_sourceLoadError);
         if (m_sourceSnapshot) {
             if (m_sourceSnapshot->hash != m_linkedSource->sourceHash) {
@@ -1366,12 +1665,13 @@ void MainWindow::loadNote(qint64 noteId)
         }
     }
     NoteRecord loaded;
-    bool cacheHit = false;
-    const int expectedRevision = summaryRevision(noteId);
+    const int row = m_noteList->rowForNote(noteId);
+    const auto* summary = row >= 0 ? &m_noteList->summaries().at(row) : nullptr;
     if (const NoteRecord* cached = m_noteCache.object(noteId);
-        cached && (expectedRevision <= 0 || cached->bodyRevision == expectedRevision)) {
+        cached && summary && cached->bodyRevision == summary->bodyRevision
+        && cached->contentHash == summary->contentHash) {
         loaded = *cached;
-        cacheHit = true;
+        static_cast<NoteSummary&>(loaded) = *summary;
     } else {
         QString error;
         const std::optional<NoteRecord> note = m_database->note(noteId, &error);
@@ -1399,15 +1699,17 @@ void MainWindow::loadNote(qint64 noteId)
     m_editor->setReadOnly(loaded.kind == QStringLiteral("sticky") || m_linkedSource.has_value());
     loadSourceState(noteId, loaded);
     m_editor->document()->setModified(false);
-    m_dirty = false;
+    m_pendingEdit = Edit::None;
     m_loadingNote = false;
-    Q_UNUSED(cacheHit)
     setStatusMessage(QStringLiteral("已保存 · %1")
                          .arg(loaded.updatedAt.toLocalTime().toString(QStringLiteral("MM-dd HH:mm"))));
     updateDocumentInfo();
     updateFormatControls();
     m_noteMeta->setToolTip(m_database->noteSourcePath(noteId));
-    refreshTodos();
+    // A direct selection in the same catalog cannot change the tasks.
+    // Linked files, on the other hand, can be synchronized during loading.
+    if (selectingFromList && !m_linkedSource) applyTodoMarkers();
+    else refreshTodos();
     if(!m_historyJump && (m_navigationHistory.isEmpty() || m_navigationHistory.value(m_navigationIndex)!=noteId)) {
         while(m_navigationHistory.size()>m_navigationIndex+1)m_navigationHistory.removeLast();
         m_navigationHistory.append(noteId);if(m_navigationHistory.size()>100)m_navigationHistory.removeFirst();
@@ -1422,29 +1724,40 @@ bool MainWindow::saveCurrentNote(bool force)
     Q_UNUSED(force)
     if (m_currentNoteId < 0 || m_loadingNote)
         return true;
-    if (!m_dirty)
+    if (!hasPendingEdit())
         return true;
 
     QString title = m_titleEdit->text().trimmed();
     if (title.isEmpty())
         title = QStringLiteral("无标题笔记");
 
-    QString html = m_editor->toHtml();
-    QString plainText = m_editor->toPlainText();
-    if(m_linkedSource && m_sourceSnapshot)
-        DocumentImporter::renderDocument(m_sourceEditor->toPlainText(),m_linkedSource->sourceKind,QFileInfo(m_linkedSource->sourcePath).absolutePath(),&html,&plainText);
-    const QByteArray hash = htmlHash(html);
-    const bool sourceChanged=m_linkedSource && m_sourceSnapshot && m_sourceEditor->toPlainText()!=m_sourceSnapshot->text;
-    const bool bodyChanged = hash != m_currentContentHash || sourceChanged;
-    const bool stickyMetadataOnly = m_currentNoteKind == QStringLiteral("sticky")
-        && m_editor->isReadOnly();
-    const bool metadataOnly = stickyMetadataOnly || !bodyChanged;
+    // Serializing Qt's document normalizes imported HTML. A pure rename must
+    // leave the original bytes and revision alone, including on a cache miss.
+    const bool editingBody = m_pendingEdit == Edit::Body
+        && !(m_currentNoteKind == QStringLiteral("sticky") && m_editor->isReadOnly())
+        && !(m_linkedSource && m_linkedSource->sourceKind == "pdf");
+    QString html, plainText, sourceText;
+    auto serializeBody = [&] {
+        if (m_linkedSource && m_sourceSnapshot) {
+            sourceText = m_sourceEditor->toPlainText();
+            DocumentImporter::renderDocument(sourceText, m_linkedSource->sourceKind,
+                QFileInfo(m_linkedSource->sourcePath).absolutePath(), &html, &plainText);
+        } else {
+            html = m_editor->toHtml();
+            plainText = m_editor->toPlainText();
+        }
+    };
+    if (editingBody) serializeBody();
+    const auto hash = editingBody ? Database::contentHash(html) : m_currentContentHash;
+    const bool sourceChanged = editingBody && m_linkedSource && m_sourceSnapshot
+        && sourceText != m_sourceSnapshot->text;
+    const bool metadataOnly = hash == m_currentContentHash && !sourceChanged;
 
     QString error;
     std::optional<LinkedSourceRecord> linkedSource;
     QByteArray linkedBytes;
     SourceWriteResult sourceWrite;
-    if (bodyChanged && m_currentNoteKind == QStringLiteral("note")) {
+    if (!metadataOnly && m_currentNoteKind == QStringLiteral("note")) {
         linkedSource = m_database->linkedSource(m_currentNoteId, &error);
         if (!error.isEmpty()) {
             setStatusMessage(databaseErrorText(QStringLiteral("读取对接文件失败"), error), true);
@@ -1460,7 +1773,7 @@ bool MainWindow::saveCurrentNote(bool force)
             if(!WorkspaceStore(*m_database).capture(m_currentNoteId,QStringLiteral("写回源文件前"),&error)){
                 setStatusMessage(error,true);return false;
             }
-            sourceWrite=SourceFile::write(*m_sourceSnapshot,m_sourceEditor->toPlainText(),QDir(m_database->dataDirectory()).filePath("write-recovery"));
+            sourceWrite=SourceFile::write(*m_sourceSnapshot,sourceText,QDir(m_database->dataDirectory()).filePath("write-recovery"));
             if(!sourceWrite.success()){
                 const bool preserved=keepRecoveryDraft(html,plainText);
                 m_sourceState->setText(sourceWrite.error);
@@ -1473,6 +1786,7 @@ bool MainWindow::saveCurrentNote(bool force)
         ? m_database->renameNote(m_currentNoteId, title, &error)
         : m_database->updateNote(m_currentNoteId, title, html, plainText, &error,QStringLiteral("编辑保存"),m_currentContentHash,linkedSource?&linkedBytes:nullptr);
     if (!saved) {
+        if (!editingBody) serializeBody();
         keepRecoveryDraft(html,plainText);
         setStatusMessage(databaseErrorText(QStringLiteral("自动保存失败"), error), true);
         m_saveTimer->start(1600);
@@ -1485,75 +1799,57 @@ bool MainWindow::saveCurrentNote(bool force)
         if(!SourceFile::finishWrite(sourceWrite,&linkedError))setStatusMessage(linkedError,true);
         m_sourceState->setText(QStringLiteral("已写回 · %1").arg(QFileInfo(linkedSource->sourcePath).fileName()));
     }
-    WorkspaceStore(*m_database).clearDraft(m_currentNoteId);
-
-    m_dirty = false;
-    if (!metadataOnly && hash!=m_currentContentHash)
-        ++m_currentBodyRevision;
-    if (!stickyMetadataOnly)
-        m_currentContentHash = hash;
+    m_pendingEdit = Edit::None;
     m_editor->document()->setModified(false);
     m_sourceEditor->document()->setModified(false);
     const QDateTime updatedAt = QDateTime::currentDateTimeUtc();
 
-    NoteRecord cached;
-    cached.id = m_currentNoteId;
-    cached.folderId = m_currentFolderId;
-    cached.title = title;
-    cached.html = html;
-    cached.plainText = plainText;
-    cached.excerpt = plainTextExcerpt(plainText);
-    cached.kind = m_currentNoteKind;
-    cached.bodyRevision = m_currentBodyRevision;
-    cached.contentHash = m_currentContentHash;
-    cached.createdAt = m_currentCreatedAt;
-    cached.updatedAt = updatedAt;
-    if (stickyMetadataOnly) {
-        m_noteCache.remove(m_currentNoteId);
-        QString reloadError;
-        if (const std::optional<NoteRecord> latest = m_database->note(m_currentNoteId, &reloadError);
-            latest.has_value()) {
-            cached = *latest;
-            m_currentBodyRevision = latest->bodyRevision;
-            m_currentContentHash = latest->contentHash;
-            cacheNote(*latest);
+    if (metadataOnly) {
+        // A title change does not resolve an outstanding recovery draft.
+        if (auto* cached = m_noteCache.object(m_currentNoteId)) {
+            cached->title = title;
+            cached->updatedAt = updatedAt;
+        }
+        const int row = m_noteList->rowForNote(m_currentNoteId);
+        if (row >= 0) {
+            auto summary = m_noteList->summaries().at(row);
+            summary.title = title;
+            summary.updatedAt = updatedAt;
+            m_noteList->updateNote(summary);
         }
     } else {
+        WorkspaceStore(*m_database).clearDraft(m_currentNoteId);
+        if (hash != m_currentContentHash) ++m_currentBodyRevision;
+        m_currentContentHash = hash;
+        NoteRecord cached;
+        cached.id = m_currentNoteId;
+        cached.folderId = m_currentFolderId;
+        cached.title = title;
+        cached.html = html;
+        cached.plainText = plainText;
+        cached.excerpt = Database::noteExcerpt(plainText);
+        cached.kind = m_currentNoteKind;
+        cached.bodyRevision = m_currentBodyRevision;
+        cached.contentHash = m_currentContentHash;
+        cached.createdAt = m_currentCreatedAt;
+        cached.updatedAt = updatedAt;
         cacheNote(cached);
+        m_noteList->updateNote(cached);
     }
 
     setStatusMessage(QStringLiteral("已自动保存 · %1")
                          .arg(QTime::currentTime().toString(QStringLiteral("HH:mm:ss"))));
 
-    for (int row = 0; row < m_noteList->count(); ++row) {
-        NotebookItem* item = m_noteList->item(row);
-        if (item->data(Qt::UserRole).toLongLong() == m_currentNoteId) {
-            item->setText(noteListText(title, cached.excerpt, cached.kind, updatedAt));
-            item->setData(Qt::UserRole + 1, cached.bodyRevision);
-            item->setData(Qt::UserRole + 2, cached.contentHash);
-            item->setData(Qt::UserRole + 3, cached.folderId);
-            item->setData(Qt::UserRole + 4, cached.kind);
-            const int folderIndex = m_noteFolderCombo->findData(cached.folderId);
-            item->setData(NocturneUi::NoteTitleRole, title);
-            item->setData(NocturneUi::NoteExcerptRole, cached.excerpt);
-            item->setData(NocturneUi::NoteGroupRole,
-                          folderIndex >= 0 ? m_noteFolderCombo->itemText(folderIndex)
-                                           : QStringLiteral("未分组"));
-            item->setData(NocturneUi::NoteTimeRole,
-                          updatedAt.toLocalTime().toString(QStringLiteral("MM-dd  HH:mm")));
-            item->setData(NocturneUi::NoteKindRole, cached.kind);
-            break;
-        }
-    }
     refreshTodos();
     return true;
 }
 
-void MainWindow::scheduleSave()
+void MainWindow::scheduleSave(Edit edit)
 {
     if (m_loadingNote || m_currentNoteId < 0)
         return;
-    m_dirty = true;
+    if (m_pendingEdit != Edit::Body)
+        m_pendingEdit = edit;
     m_saveStateLabel->setStyleSheet(QString());
     m_saveStateLabel->setText(QStringLiteral("正在编辑…"));
     m_saveTimer->start();
@@ -1561,6 +1857,7 @@ void MainWindow::scheduleSave()
 
 void MainWindow::createNote()
 {
+    if (!showNotes()) return;
     if(!saveCurrentNote(true))return;
     QString error;
     const qint64 filterFolder = selectedFolderFilter();
@@ -1576,8 +1873,10 @@ void MainWindow::createNote()
         setStatusMessage(databaseErrorText(QStringLiteral("新建笔记失败"), error), true);
         return;
     }
+    if(m_graphActive)leaveStarMap();
+    clearCatalogFilters();
     m_searchEdit->clear();
-    refreshNotes(id);
+    refreshNotes(id,NotebookTree::Refresh::Reveal);
     m_titleEdit->selectAll();
     m_titleEdit->setFocus();
 }
@@ -1766,6 +2065,8 @@ void MainWindow::collectStickies()
     m_noteCache.clear();
     m_searchTimer->stop();
     m_searchEdit->clear();
+    if(m_graphActive)leaveStarMap();
+    clearCatalogFilters();
     refreshFolders(folderId);
     refreshNotes(noteId);
     setStatusMessage(QStringLiteral("已将 %1 枚便签收入“%2”")
@@ -1920,9 +2221,14 @@ void MainWindow::showNoteContextMenu(const QPoint& position)
         menu.addAction(QStringLiteral("导入文件夹…"), this, &MainWindow::importFolder);
         if (id > 0) {
             menu.addSeparator();
+            menu.addAction(QStringLiteral("属性与分类…"),this,[this,id]{editItemMetadata({ItemKind::Folder,id});});
+            menu.addAction(QStringLiteral("关联资料…"),this,[this,id]{editItemRelations({ItemKind::Folder,id});});
+            menu.addAction(MemoryLibraryStore(*m_database).forFolder(id)?QStringLiteral("管理 AI 记忆组…"):QStringLiteral("设为 AI 记忆组…"),this,[this,id]{QString error;auto value=MemoryLibraryStore(*m_database).registerFolder(id,&error);if(!value){setStatusMessage(error,true);return;}QSettings().setValue("ai/lastMemoryLibrary",value->id);showMemoryLibrary();});
             if(!WorkspaceStore(*m_database).linkedFolderPath(id).isEmpty())menu.addAction(QStringLiteral("重新关联目录位置…"),this,&MainWindow::relinkSelectedDirectory);
             const QString sourcePath = WorkspaceStore(*m_database).linkedFolderPath(id);
             if (!sourcePath.isEmpty()) {
+                if (!ManagedStorage(*m_database).containing(sourcePath))
+                    menu.addAction(QStringLiteral("保存目录副本到夜航…"), this, &MainWindow::preserveSelectedDirectory);
                 const bool configured = WorkspaceStore(*m_database).refreshRootPaths().contains(sourcePath, Qt::CaseInsensitive);
                 menu.addAction(configured ? QStringLiteral("取消此刷新目录设置") : QStringLiteral("设置为刷新目录…"),
                     this, &MainWindow::configureSelectedRefreshRoot);
@@ -1943,6 +2249,8 @@ void MainWindow::showNoteContextMenu(const QPoint& position)
     }
     QAction* renameAction = menu.addAction(QStringLiteral("重命名"));
     const qint64 noteId=item->data(Qt::UserRole).toLongLong();
+    menu.addAction(QStringLiteral("属性与分类…"),this,[this,noteId]{editItemMetadata({ItemKind::Note,noteId});});
+    menu.addAction(QStringLiteral("关联资料…"),this,[this,noteId]{editItemRelations({ItemKind::Note,noteId});});
     const bool pinned=WorkspaceStore(*m_database).activity(noteId).pinned;
     menu.addAction(pinned?QStringLiteral("取消置顶"):QStringLiteral("置顶笔记"),this,[this,noteId,pinned]{QString error;if(!WorkspaceStore(*m_database).setPinned(noteId,!pinned,&error))setStatusMessage(error,true);else refreshNotes(m_currentNoteId);});
     menu.addAction(QStringLiteral("航迹 · 修改记录…"),this,&MainWindow::showHistory);
@@ -1986,13 +2294,15 @@ void MainWindow::deleteCurrentNote()
 
 void MainWindow::importDocument()
 {
+    if (!showNotes()) return;
     const QStringList files = NocturneDialogs::getOpenFileNames(this, QStringLiteral("导入文档（可多选）"), QString(),
-        QStringLiteral("支持的文档 (*.md *.markdown *.txt *.html *.htm);;Markdown (*.md *.markdown);;纯文本 (*.txt);;HTML (*.html *.htm)"));
+        QStringLiteral("支持的文档 (*.md *.markdown *.txt *.html *.htm *.pdf);;Markdown (*.md *.markdown);;纯文本 (*.txt);;HTML (*.html *.htm);;PDF (*.pdf)"));
     if (!files.isEmpty()) runImport(files);
 }
 
 void MainWindow::importFolder()
 {
+    if (!showNotes()) return;
     const QString directory = NocturneDialogs::getExistingDirectory(this, QStringLiteral("导入文件夹为目录"));
     if (!directory.isEmpty()) runImport({directory});
 }
@@ -2000,6 +2310,8 @@ void MainWindow::importFolder()
 void MainWindow::runImport(const QStringList& paths, qint64 parentFolder)
 {
     if (paths.isEmpty() || !saveCurrentNote()) return;
+    const auto storage = NocturneDialogs::chooseStorage(this, QStringLiteral("文档"));
+    if (!storage) return;
     if (parentFolder < 0) parentFolder = qMax<qint64>(0, selectedFolderFilter());
     NocturneDialog dialog(this);
     dialog.setObjectName(QStringLiteral("importProgressDialog"));
@@ -2009,7 +2321,9 @@ void MainWindow::runImport(const QStringList& paths, qint64 parentFolder)
     layout->setContentsMargins(28, 24, 28, 24); layout->setSpacing(16);
     auto* title = new QLabel(QStringLiteral("正在收纳文档"), dialog.body());
     title->setObjectName(QStringLiteral("dialogHeading")); layout->addWidget(title);
-    auto* hint = new QLabel(QStringLiteral("保留目录层级，原文件不改写。已导入的相同来源会跳过。"), dialog.body());
+    auto* hint = new QLabel(*storage == StorageMode::Managed
+        ? QStringLiteral("保存到夜航文档目录，保留原件及相对图片；重复导入保留已编辑副本。")
+        : QStringLiteral("保留目录层级；编辑写回原文件。源目录需自行保留与备份。"), dialog.body());
     hint->setObjectName(QStringLiteral("dialogMessage")); hint->setWordWrap(true); layout->addWidget(hint);
     auto* progress = new QProgressBar(dialog.body()); progress->setRange(0, 0); progress->setFixedHeight(4);
     layout->addWidget(progress);
@@ -2017,6 +2331,7 @@ void MainWindow::runImport(const QStringList& paths, qint64 parentFolder)
     current->setObjectName(QStringLiteral("dialogMessage")); current->setWordWrap(true); layout->addWidget(current);
     auto* cancel = new QPushButton(QStringLiteral("取消"), dialog.body()); layout->addWidget(cancel, 0, Qt::AlignRight);
     DocumentImporter worker(paths, parentFolder);
+    worker.setStorageMode(*storage);
     connect(&worker, &DocumentImporter::progress, &dialog, [current](int imported, int skipped, const QString& file) {
         current->setText(QStringLiteral("已导入 %1 · 跳过 %2\n%3").arg(imported).arg(skipped).arg(file));
     });
@@ -2028,6 +2343,7 @@ void MainWindow::runImport(const QStringList& paths, qint64 parentFolder)
     const bool cancelled = worker.isRunning();
     if (cancelled) worker.requestInterruption();
     worker.wait();
+    if(worker.lastNoteId>0){if(m_graphActive)leaveStarMap();clearCatalogFilters();}
     m_searchEdit->clear(); m_treeFolderId = Database::AllFolders;
     refreshFolders(); refreshNotes(worker.lastNoteId > 0 ? worker.lastNoteId : m_currentNoteId);
     QString report = QStringLiteral("已导入 %1 篇 · 跳过 %2 项 · 失败 %3 项")
@@ -2069,13 +2385,13 @@ void MainWindow::setSelectionTodo()
         anchor, m_editor->toHtml(), m_editor->toPlainText(), &error);
     if (!id) { m_editor->undo(); setStatusMessage(error, true); return; }
     m_saveTimer->stop();
-    m_dirty = false;
+    m_pendingEdit = Edit::None;
     m_noteCache.remove(m_currentNoteId);
     if (const auto note = m_database->note(m_currentNoteId); note.has_value()) {
         m_currentBodyRevision = note->bodyRevision; m_currentContentHash = note->contentHash; cacheNote(*note);
     }
     m_editor->document()->setModified(false);
-    refreshNotes(m_currentNoteId); refreshTodos();
+    refreshNotes(m_currentNoteId);
     setStatusMessage(QStringLiteral("已设置文段待办 · 双击右侧待办可回到这里"));
 }
 
@@ -2090,8 +2406,10 @@ void MainWindow::locateTodo(QListWidgetItem* item)
 void MainWindow::navigateToTodo(qint64 id, const QString& anchor)
 {
     if (!saveCurrentNote()) return;
+    if(m_graphActive)leaveStarMap();
+    clearCatalogFilters();
     m_searchEdit->clear(); m_treeFolderId = Database::AllFolders;
-    refreshFolders(); refreshNotes(id);
+    refreshFolders(); refreshNotes(id,NotebookTree::Refresh::Reveal);
     if (m_currentNoteId != id || !m_editor->locateTodo(anchor))
         setStatusMessage(QStringLiteral("源文段已移除，待办文字仍保留。"));
 }
@@ -2235,6 +2553,7 @@ void MainWindow::createFolder(qint64 parentId)
         return;
     }
     const qint64 filter = selectedFolderFilter();
+    clearCatalogFilters();
     refreshFolders(filter);
     refreshNotes(m_currentNoteId);
     setStatusMessage(QStringLiteral("已创建分组“%1”").arg(name));
@@ -2346,6 +2665,14 @@ void MainWindow::moveCurrentNoteToSelectedFolder()
                                   : QStringLiteral("笔记已移到“未分组”"));
 }
 
+void MainWindow::applyTodoMarkers()
+{
+    const QSignalBlocker blocker(m_editor);
+    const bool modified = m_editor->document()->isModified();
+    m_editor->setTodoStates(m_todoMarkers.value(m_currentNoteId));
+    m_editor->document()->setModified(modified);
+}
+
 void MainWindow::refreshTodos()
 {
     QString error;
@@ -2355,34 +2682,48 @@ void MainWindow::refreshTodos()
         return;
     }
 
-    QHash<QString,bool> todoStates;
-    for(const auto& todo:todos)if(todo.noteId==m_currentNoteId)todoStates.insert(todo.anchor,todo.done);
-    const qint64 folder=m_todoFolderFilter && m_todoFolderFilter->currentIndex()>=0?m_todoFolderFilter->currentData().toLongLong():Database::AllFolders;
-    if(folder!=Database::AllFolders){QSet<qint64> notes;for(const auto& note:m_database->listNoteSummaries({},&error,folder))notes.insert(note.id);todos.erase(std::remove_if(todos.begin(),todos.end(),[&](const TodoRecord& todo){return todo.noteId>0?!notes.contains(todo.noteId):folder!=Database::UnfiledFolder;}),todos.end());}
-    m_loadingTodos = true;
-    m_todoList->clear();
+    // Keep in-text markers independent of the sidebar filter. The joined
+    // folder id plus the existing tree avoid fetching every note in a project.
+    m_todoMarkers.clear();
+    for (const auto& todo : std::as_const(todos))
+        if (todo.noteId > 0) m_todoMarkers[todo.noteId].insert(todo.anchor, todo.done);
+    applyTodoMarkers();
+    const qint64 folder = m_todoFolderFilter && m_todoFolderFilter->currentIndex() >= 0
+        ? m_todoFolderFilter->currentData().toLongLong() : Database::AllFolders;
+    if (folder != Database::AllFolders)
+        todos.removeIf([&](const TodoRecord& todo) { return !m_noteList->inFolder(todo.noteFolderId, folder); });
+
+    // Preserve selection, scroll position and active mouse gestures when the
+    // user changes notes. Only replace the rows if their identities move.
+    bool sameOrder = m_todoList->count() == todos.size();
+    for (int i = 0; sameOrder && i < todos.size(); ++i)
+        sameOrder = m_todoList->item(i)->data(Qt::UserRole).toLongLong() == todos.at(i).id;
+    const QSignalBlocker blockList(m_todoList);
+    if (!sameOrder) m_todoList->clear();
     int completed = 0;
-    for (const TodoRecord& todo : todos) {
-        auto* item = new QListWidgetItem(todo.text, m_todoList);
-        item->setData(Qt::UserRole, todo.id);
+    for (int i = 0; i < todos.size(); ++i) {
+        const auto& todo = todos.at(i);
+        auto* item = sameOrder ? m_todoList->item(i) : new QListWidgetItem(m_todoList);
+        if (!sameOrder) {
+            item->setData(Qt::UserRole, todo.id);
+            item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
+        }
+        if (todo.done) ++completed;
+        const Qt::CheckState state = todo.done ? Qt::Checked : Qt::Unchecked;
+        if (sameOrder && item->checkState() == state && item->font().strikeOut() == todo.done
+            && item->text() == todo.text && item->data(Qt::UserRole + 1).toLongLong() == todo.noteId
+            && item->data(Qt::UserRole + 2).toString() == todo.anchor
+            && item->data(Qt::UserRole + 3).toString() == todo.noteTitle)
+            continue;
+        item->setText(todo.text);
         item->setData(Qt::UserRole + 1, todo.noteId);
         item->setData(Qt::UserRole + 2, todo.anchor);
+        item->setData(Qt::UserRole + 3, todo.noteTitle);
         item->setToolTip(todo.noteId > 0 ? QStringLiteral("来自：%1\n双击定位正文").arg(todo.noteTitle) : todo.text);
-        item->setFlags(item->flags() | Qt::ItemIsUserCheckable);
-        item->setCheckState(todo.done ? Qt::Checked : Qt::Unchecked);
-        item->setSizeHint(QSize(0, 44));
+        item->setCheckState(state);
         QFont font = item->font();
         font.setStrikeOut(todo.done);
         item->setFont(font);
-        if (todo.done)
-            ++completed;
-    }
-    m_loadingTodos = false;
-    {
-        const QSignalBlocker blocker(m_editor);
-        const bool modified = m_editor->document()->isModified();
-        m_editor->setTodoStates(todoStates);
-        m_editor->document()->setModified(modified);
     }
     m_todoSummaryLabel->setText(todos.isEmpty() ? QStringLiteral("暂无待办，留一点空白。")
         : QStringLiteral("%1 / %2  已完成").arg(completed).arg(todos.size()));
@@ -2533,26 +2874,7 @@ void MainWindow::insertImage(const QImage& original, const QString& sourceName)
         return;
     }
 
-    const QUrl imageUrl = QUrl::fromLocalFile(attachmentPath);
-    m_editor->document()->addResource(QTextDocument::ImageResource, imageUrl, image);
-
-    const int availableWidth = std::max(260, m_editor->viewport()->width() - 50);
-    const qreal scale = std::min<qreal>(1.0, static_cast<qreal>(availableWidth) / image.width());
-    QTextImageFormat imageFormat;
-    imageFormat.setName(imageUrl.toString());
-    imageFormat.setWidth(image.width() * scale);
-    imageFormat.setHeight(image.height() * scale);
-
-    QTextCursor cursor = m_editor->textCursor();
-    if (!cursor.atBlockStart())
-        cursor.insertBlock();
-    cursor.insertImage(imageFormat);
-    QTextBlockFormat imageBlock = cursor.blockFormat();
-    imageBlock.setLineHeight(0, QTextBlockFormat::SingleHeight);
-    cursor.setBlockFormat(imageBlock);
-    cursor.insertBlock(QTextBlockFormat(), QTextCharFormat());
-    m_editor->setTextCursor(cursor);
-    m_editor->setFocus();
+    m_editor->insertLocalImage(QUrl::fromLocalFile(attachmentPath), image);
     setStatusMessage(QStringLiteral("已插入图片 · %1 × %2").arg(image.width()).arg(image.height()));
 }
 
@@ -2561,6 +2883,10 @@ QString MainWindow::saveImageAttachment(const QImage& image,
                                         QString* error)
 {
     QDir dataDir(m_database->dataDirectory());
+    if (ManagedStorage::hasPathLink(dataDir.filePath("attachments"))) {
+        if (error) *error = QStringLiteral("附件目录不能使用链接或联接点");
+        return {};
+    }
     if (!dataDir.mkpath(QStringLiteral("attachments"))) {
         if (error)
             *error = QStringLiteral("无法创建附件目录");
@@ -2572,18 +2898,40 @@ QString MainWindow::saveImageAttachment(const QImage& image,
         return QString();
     }
 
+    // Encode once at the PNG writer's normal lossless setting. Qt interprets
+    // the compression setting on a 0..100 scale, not as a zlib level.
+    QByteArray png;
+    QBuffer buffer(&png);
+    buffer.open(QIODevice::WriteOnly);
+    QImageWriter writer(&buffer, "PNG");
+    if (!writer.write(image)) {
+        if (error) *error = writer.errorString();
+        return {};
+    }
+    buffer.close();
+
+    // The byte count only narrows the candidates. Reuse is allowed exclusively
+    // for identical bytes in this library, never for an external source.
+    const QString prefix = QStringLiteral("img-%1-").arg(png.size());
+    const auto candidates = dataDir.entryInfoList({prefix + "*.png"},
+                                                   QDir::Files | QDir::NoSymLinks, QDir::NoSort);
+    for (const auto& candidate : candidates) {
+        if (candidate.size() != png.size()) continue;
+        QFile file(candidate.absoluteFilePath());
+        if (file.open(QIODevice::ReadOnly) && file.read(png.size() + 1) == png)
+            return candidate.absoluteFilePath();
+    }
+
     QString base = sourceName;
     base.replace(QRegularExpression(QStringLiteral("[^a-zA-Z0-9_-]+")), QStringLiteral("-"));
     if (base.isEmpty())
         base = QStringLiteral("image");
     const QString name = QStringLiteral("%1-%2.png")
                              .arg(base.left(28), QUuid::createUuid().toString(QUuid::WithoutBraces));
-    const QString path = dataDir.filePath(name);
-    QImageWriter writer(path, "PNG");
-    writer.setCompression(6);
-    if (!writer.write(image)) {
-        if (error)
-            *error = writer.errorString();
+    const QString path = dataDir.filePath(prefix + name);
+    QSaveFile file(path);
+    if (!file.open(QIODevice::WriteOnly) || file.write(png) != png.size() || !file.commit()) {
+        if (error) *error = file.errorString();
         return QString();
     }
     return path;
@@ -2596,16 +2944,6 @@ void MainWindow::cacheNote(const NoteRecord& note)
     const int costKiB = std::max(1, static_cast<int>((characters * sizeof(QChar) + 1023) / 1024));
     m_noteCache.remove(note.id);
     m_noteCache.insert(note.id, new NoteRecord(note), costKiB);
-}
-
-int MainWindow::summaryRevision(qint64 noteId) const
-{
-    for (int row = 0; row < m_noteList->count(); ++row) {
-        const NotebookItem* item = m_noteList->item(row);
-        if (item->data(Qt::UserRole).toLongLong() == noteId)
-            return item->data(Qt::UserRole + 1).toInt();
-    }
-    return 0;
 }
 
 void MainWindow::selectCurrentFolderInEditor()
@@ -2621,13 +2959,18 @@ void MainWindow::selectCurrentFolderInEditor()
 
 void MainWindow::suspendHeavyContent()
 {
-    if (m_contentSuspended || m_quitting || !m_editor)
+    if(m_starMap)m_starMap->releaseScene();
+    if(m_pdfReader)m_pdfReader->suspend();
+    if (m_styleLibrary) m_styleLibrary->suspendPreview();
+    if (m_quitting || !m_editor)
         return;
+    if(m_contentSuspended){if(m_indexRefreshTimer)m_indexRefreshTimer->stop();return;}
     if (!saveCurrentNote(true))
         return;
 
     rememberReadingPosition();
     m_saveTimer->stop();
+    if(m_indexRefreshTimer)m_indexRefreshTimer->stop();
     m_noteCache.clear();
     m_loadingNote = true;
     m_editor->clear();
@@ -2640,6 +2983,17 @@ void MainWindow::suspendHeavyContent()
 
 void MainWindow::resumeHeavyContent()
 {
+    if(!isVisible()||isMinimized()||m_quitting)return;
+    ensureWorkspace();
+    if(m_indexRefreshTimer&&!m_indexRefreshTimer->isActive())m_indexRefreshTimer->start();
+    if (m_listRefreshPending) {
+        m_listRefreshPending = false;
+        refreshNotes(m_currentNoteId, m_searchEdit->text().trimmed().isEmpty()
+            ? NotebookTree::Refresh::Preserve : NotebookTree::Refresh::Search);
+    }
+    if(m_graphActive){refreshStarMap();return;}
+    if(m_pdfReader&&!isMinimized())m_pdfReader->resume();
+    if (m_styleLibrary && !isMinimized()) m_styleLibrary->resumePreview();
     if (!m_contentSuspended)
         return;
     if (m_currentNoteId > 0)
@@ -2676,7 +3030,11 @@ StickyNoteWindow* MainWindow::openSticky(qint64 noteId, bool activate)
     connect(window, &StickyNoteWindow::noteSaved, this,
             [this](qint64 savedNoteId) {
                 m_noteCache.remove(savedNoteId);
-                refreshNotes(m_currentNoteId);
+                if (!m_workspaceStack || !isVisible() || isMinimized() || m_contentSuspended) {
+                    m_listRefreshPending = true;
+                    return;
+                }
+                refreshNotes(m_currentNoteId, NotebookTree::Refresh::Preserve);
             });
     connect(window, &QObject::destroyed, this,
             [this, window] { m_stickyWindows.removeOne(window); });
@@ -2687,39 +3045,50 @@ StickyNoteWindow* MainWindow::openSticky(qint64 noteId, bool activate)
 
 void MainWindow::restorePinnedStickies()
 {
-    QString error;
-    const QList<NoteSummary> notes = m_database->listNoteSummaries(QString(), &error);
-    if (!error.isEmpty()) {
-        setStatusMessage(databaseErrorText(QStringLiteral("恢复桌面便签失败"), error), true);
-        return;
-    }
-
     QSettings settings;
-    for (const NoteSummary& note : notes) {
-        if (note.kind != QStringLiteral("sticky"))
-            continue;
-        const QString base = QStringLiteral("stickyNotes/%1/").arg(note.id);
+    settings.beginGroup("stickyNotes");
+    const auto groups = settings.childGroups();
+    for (const auto& group : groups) {
+        const auto id = group.toLongLong();
+        if (id <= 0 || QString::number(id) != group) continue;
+        const auto base = group + '/';
         if (settings.value(base + QStringLiteral("open"), false).toBool()
             && settings.value(base + QStringLiteral("pinned"), true).toBool()) {
-            openSticky(note.id, false)->summon();
+            QString error;
+            const auto note = m_database->note(id, &error);
+            if (!error.isEmpty())
+                setStatusMessage(databaseErrorText(QStringLiteral("恢复桌面便签失败"), error), true);
+            if (!note || note->kind != "sticky") continue;
+            auto* sticky=openSticky(id,false);
+            if(qApp->property("backgroundLaunch").toBool()){
+                sticky->setAttribute(Qt::WA_ShowWithoutActivating);sticky->show();
+            }else sticky->summon();
         }
     }
 }
 
 void MainWindow::summonSticky()
 {
+    if(m_quitting)return;
     openSticky();
 }
 
 void MainWindow::showMainWindow()
 {
+    if(m_quitting)return;
+    ensureWorkspace();
     if (isMinimized())
         showNormal();
     else
         show();
     raise();
     activateWindow();
-    if (m_contentSuspended && !m_resumeQueued) {
+    queueWorkspaceResume();
+}
+
+void MainWindow::queueWorkspaceResume()
+{
+    if ((!m_workspaceStack || m_contentSuspended || m_listRefreshPending) && !m_resumeQueued) {
         m_resumeQueued = true;
         QTimer::singleShot(0, this, [this] {
             m_resumeQueued = false;
@@ -2746,6 +3115,11 @@ void MainWindow::startBackup(bool automatic)
 {
     if (m_quitting)
         return;
+    if (m_spaceThread) {
+        if (automatic) scheduleAutomaticBackup();
+        else setStatusMessage(QStringLiteral("正在整理空间，请稍后再备份"), true);
+        return;
+    }
     if (automatic
         && BackupManager(m_database->dataDirectory())
                .hasAutomaticBackupForDate(QDate::currentDate())) {
@@ -2790,11 +3164,15 @@ void MainWindow::startBackup(bool automatic)
                                   .arg(result->removedOldBackups)
                             : QStringLiteral("备份完成"));
                     if (!automatic && !m_quitAfterBackup && isVisible()) {
+                        QString detail = QStringLiteral("夜航已建立可独立恢复的本地备份：\n%1").arg(cleaned);
+                        if (result->savedBytes > 0)
+                            detail += QStringLiteral("\n无损压缩节省约 %1。").arg(QLocale().formattedDataSize(result->savedBytes));
+                        if (result->compressionSkipped > 0)
+                            detail += QStringLiteral("\n%1 项未压缩，已保留原文件。").arg(result->compressionSkipped);
                         NocturneDialogs::information(
                             this,
                             QStringLiteral("备份完成"),
-                            QStringLiteral("夜航已建立可独立恢复的本地备份：\n%1")
-                                .arg(cleaned));
+                            detail);
                     }
                 } else {
                     setStatusMessage(QStringLiteral("今日自动备份已经就绪"));
@@ -2820,12 +3198,45 @@ void MainWindow::openBackupDirectory()
 
 void MainWindow::requestQuit()
 {
-    m_quitting = true;
-    saveCurrentNote(true);
-    for (StickyNoteWindow* window : m_stickyWindows) {
-        if (window)
-            window->flushSave();
+    if (m_styleLibrary && !m_styleLibrary->prepareToLeave()) return;
+    QString reason;if(!saveForShutdown(&reason)){setStatusMessage(reason,true);return;}
+    finishQuit();
+}
+bool MainWindow::saveForShutdown(QString* reason)
+{
+    if(m_styleLibrary&&!m_styleLibrary->flushPendingEdits()){
+        *reason=QStringLiteral("网页说明保存失败，编辑内容已保留，未退出。");return false;}
+    if(!saveCurrentNote(true)){*reason=m_saveStateLabel->text();return false;}
+    for(auto* sticky:m_stickyWindows)if(sticky&&!sticky->flushSave()){
+        *reason=QStringLiteral("有便签保存失败，已保留窗口和编辑，未退出。");return false;}
+    rememberReadingPosition();
+    QSettings settings;settings.setValue("main/geometry",saveGeometry());settings.sync();
+    if(settings.status()!=QSettings::NoError){*reason=QStringLiteral("窗口与阅读位置设置保存失败，未退出。");return false;}
+    return true;
+}
+QJsonObject MainWindow::maintenanceRequest(const QString& action)
+{
+    QJsonObject reply{{"ok",true},{"pid",QCoreApplication::applicationPid()},
+        {"executable",QCoreApplication::applicationFilePath()},{"dataDirectory",m_database->dataDirectory()},
+        {"state",m_quitting?"exiting":"running"},{"version",QCoreApplication::applicationVersion()}};
+    if(action=="status"||m_quitting)return reply;
+    if(action!="save"&&action!="quit-for-update")return {{"ok",false},{"code","invalid_request"}};
+    if(QApplication::activeModalWidget()||m_sourceRefresh||m_backupThread||m_spaceThread){
+        reply.insert("ok",false);reply.insert("code","busy");reply.insert("retryable",true);
+        reply.insert("reason",QStringLiteral("仍有对话框、目录刷新、备份或空间整理正在进行，未退出。"));return reply;}
+    QString reason;
+    if(!saveForShutdown(&reason)){
+        reply.insert("ok",false);reply.insert("code","save_failed");reply.insert("retryable",false);reply.insert("reason",reason);return reply;}
+    reply.insert("state",action=="save"?"saved":"exiting");
+    if(action=="quit-for-update"){
+        m_quitting=true;setEnabled(false);for(auto* sticky:m_stickyWindows)if(sticky)sticky->setEnabled(false);
+        QTimer::singleShot(200,this,&MainWindow::finishQuit);
     }
+    return reply;
+}
+void MainWindow::finishQuit()
+{
+    m_quitting = true;
     if (m_trayIcon)
         m_trayIcon->hide();
     QSettings settings;
@@ -2878,11 +3289,25 @@ void MainWindow::updateFormatControls()
 
 void MainWindow::setStatusMessage(const QString& message, bool warning)
 {
-    if (!m_saveStateLabel)
+    if (!m_saveStateLabel) {
+        if (warning || !m_pendingWarning) {
+            m_pendingStatus = message;
+            m_pendingWarning = warning;
+        }
         return;
+    }
     m_saveStateLabel->setText(message);
     m_saveStateLabel->setToolTip(message);
     m_saveStateLabel->setStyleSheet(warning ? QStringLiteral("color: #D5847D;") : QString());
+}
+
+void MainWindow::showEvent(QShowEvent* event)
+{
+    if (!isMinimized())
+        ensureWorkspace();
+    QMainWindow::showEvent(event);
+    if (!isMinimized())
+        queueWorkspaceResume();
 }
 
 void MainWindow::changeEvent(QEvent* event)
@@ -2895,8 +3320,8 @@ void MainWindow::changeEvent(QEvent* event)
                 if (isMinimized())
                     suspendHeavyContent();
             });
-        } else if (m_contentSuspended && isVisible()) {
-            QTimer::singleShot(0, this, &MainWindow::resumeHeavyContent);
+        } else if (isVisible()) {
+            queueWorkspaceResume();
         }
     }
 }

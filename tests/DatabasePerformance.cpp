@@ -4,6 +4,8 @@
 #include <QDir>
 #include <QElapsedTimer>
 #include <QFileInfo>
+#include <QSqlDatabase>
+#include <QSqlQuery>
 #include <QStandardPaths>
 #include <QString>
 #include <QUuid>
@@ -150,6 +152,26 @@ int main(int argc, char* argv[])
 
     const QString dataDirectory = database->dataDirectory();
     database.reset();
+    // The live main file excludes pages that are still in WAL. Report the
+    // closed size and, where SQLite exposes dbstat, the index's own pages.
+    const QString connection = QUuid::createUuid().toString(QUuid::Id128);
+    {
+        auto sample = QSqlDatabase::addDatabase("QSQLITE", connection);
+        sample.setDatabaseName(databaseFile.absoluteFilePath());
+        sample.setConnectOptions("QSQLITE_OPEN_READONLY");
+        ok &= check(sample.open(), "closed fixture reopens read-only for space measurements");
+        std::cout << "STORAGE closed_mib=" << QFileInfo(databaseFile.absoluteFilePath()).size() / 1048576.0;
+        QSqlQuery pages(sample);
+        if (pages.exec("SELECT sqlite_compileoption_used('ENABLE_DBSTAT_VTAB')") && pages.next()
+            && pages.value(0).toBool()) {
+            const bool measured = pages.exec("SELECT sum(pgsize) FROM dbstat WHERE name='idx_notes_live_summary'")
+                && pages.next() && pages.value(0).toLongLong() > 0;
+            ok &= check(measured, "summary index occupies measurable pages");
+            if (measured) std::cout << " summary_index_mib=" << pages.value(0).toLongLong() / 1048576.0;
+        }
+        std::cout << '\n';
+    }
+    QSqlDatabase::removeDatabase(connection);
     removeTestData(dataDirectory);
     return ok ? 0 : 1;
 }

@@ -15,6 +15,9 @@
 #include <QUuid>
 
 #include <iostream>
+#ifdef Q_OS_WIN
+#include <windows.h>
+#endif
 
 namespace {
 bool check(bool condition, const char* message)
@@ -83,8 +86,9 @@ int main(int argc, char* argv[])
                     "source attachment directory creates");
         QFile attachment(QDir(attachmentDirectory).filePath(
             QStringLiteral("lighthouse.txt")));
+        const QByteArray fileBytes = QByteArray("nocturne-attachment").repeated(65536);
         ok &= check(attachment.open(QIODevice::WriteOnly)
-                        && attachment.write("nocturne-attachment") > 0,
+                        && attachment.write(fileBytes) == fileBytes.size(),
                     "source attachment writes");
         attachment.close();
 
@@ -109,6 +113,20 @@ int main(int argc, char* argv[])
                     "backup database exists");
         ok &= check(QFileInfo::exists(copiedAttachment),
                     "nested attachment is copied");
+        QFile copy(copiedAttachment);
+        ok &= check(copy.open(QIODevice::ReadOnly) && copy.readAll() == fileBytes,
+                    "snapshot preserves the original attachment bytes");
+        copy.close();
+#ifdef Q_OS_WIN
+        DWORD flags = 0;
+        const auto volume = QDir::toNativeSeparators(dataDirectory.left(3)).toStdWString();
+        if (GetVolumeInformationW(volume.c_str(), nullptr, 0, nullptr, nullptr, &flags, nullptr, 0)
+            && (flags & FILE_FILE_COMPRESSION)) {
+            const DWORD size = GetCompressedFileSizeW(QDir::toNativeSeparators(copiedAttachment).toStdWString().c_str(), nullptr);
+            std::cout << "attachment logical=" << fileBytes.size() << " stored=" << size << '\n';
+            ok &= check(size < DWORD(fileBytes.size() / 2), "new snapshots reduce allocated space on eligible NTFS");
+        }
+#endif
         ok &= check(snapshotContains(snapshotPath,
                                      QStringLiteral("可恢复的潮汐草稿")),
                     "backup database opens independently and contains the note");

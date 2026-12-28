@@ -5,8 +5,13 @@
 #include <QTreeWidget>
 #include <QVBoxLayout>
 #include <algorithm>
+#include <utility>
 
 FolderComboBox::FolderComboBox(QWidget* parent) : NocturneComboBox(parent)
+{
+}
+
+void FolderComboBox::buildPopup()
 {
     m_popup = new QFrame(this, Qt::Popup);
     m_popup->setObjectName(QStringLiteral("folderTreePopup"));
@@ -33,49 +38,74 @@ QHash<qint64, QString> FolderComboBox::folderPaths(const QList<FolderRecord>& fo
 }
 void FolderComboBox::setFolders(const QList<FolderRecord>& folders, bool includeAll, const QString& rootLabel, qint64 excludedSubtree)
 {
-    hidePopup(); clear(); m_tree->clear(); m_folders.clear();
+    if (m_popup) {
+        hidePopup();
+        m_tree->clear();
+    }
+    clear();
+    m_folders.clear();
     const auto paths = folderPaths(folders);
     QSet<qint64> excluded;
-    if (excludedSubtree > 0) excluded.insert(excludedSubtree);
-    bool changed;
-    do {
-        changed = false;
-        for (const auto& f : folders) if (excluded.contains(f.parentId) && !excluded.contains(f.id)) {
-            excluded.insert(f.id); changed = true;
+    if (excludedSubtree > 0) {
+        QMultiHash<qint64, qint64> children;
+        for (const auto& folder : folders) children.insert(folder.parentId, folder.id);
+        QList<qint64> pending{excludedSubtree};
+        while (!pending.isEmpty()) {
+            const auto id = pending.takeLast();
+            if (excluded.contains(id)) continue;
+            excluded.insert(id);
+            pending.append(children.values(id));
         }
-    } while (changed);
-    auto add = [this](const QString& name, qint64 id, const QString& path) {
-        addItem(path, id);
+    }
+    if (includeAll) addItem(QStringLiteral("全部笔记"), Database::AllFolders);
+    addItem(rootLabel, 0);
+    for (const auto& folder : folders) {
+        if (excluded.contains(folder.id)) continue;
+        m_folders.append(folder);
+        addItem(paths.value(folder.id), folder.id);
+    }
+}
+
+void FolderComboBox::populateTree()
+{
+    const auto icon = NocturneUi::icon(NocturneUi::Glyph::Folder);
+    auto makeItem = [&](const QString& name, int index) {
         auto* item = new QTreeWidgetItem;
-        item->setText(0, name); item->setToolTip(0, path); item->setData(0, Qt::UserRole, id);
-        item->setIcon(0, NocturneUi::icon(NocturneUi::Glyph::Folder)); item->setSizeHint(0, QSize(0, 34));
+        item->setText(0, name);
+        item->setToolTip(0, itemText(index));
+        item->setData(0, Qt::UserRole, itemData(index));
+        item->setIcon(0, icon);
+        item->setSizeHint(0, QSize(0, 34));
         return item;
     };
-    if (includeAll) m_tree->addTopLevelItem(add(QStringLiteral("全部笔记"), Database::AllFolders, QStringLiteral("全部笔记")));
-    m_tree->addTopLevelItem(add(rootLabel, 0, rootLabel));
-    QHash<qint64, QTreeWidgetItem*> items;
-    for (const auto& f : folders) {
-        if (excluded.contains(f.id)) continue;
-        m_folders.append(f); items.insert(f.id, add(f.name, f.id, paths.value(f.id)));
+    int index = 0;
+    while (index < count() - m_folders.size()) {
+        m_tree->addTopLevelItem(makeItem(itemText(index), index));
+        ++index;
     }
-    for (const auto& f : m_folders) {
+    QHash<qint64, QTreeWidgetItem*> items;
+    QHash<qint64, qint64> parents;
+    for (const auto& f : std::as_const(m_folders)) {
+        parents.insert(f.id, f.parentId);
+        items.insert(f.id, makeItem(f.name, index++));
+    }
+    for (const auto& f : std::as_const(m_folders)) {
         QSet<qint64> seen{f.id}; bool cycle = false;
         qint64 parent = f.parentId;
         while (items.contains(parent)) {
             if (seen.contains(parent)) { cycle = true; break; }
             seen.insert(parent);
-            const auto found = std::find_if(m_folders.cbegin(), m_folders.cend(), [parent](const FolderRecord& entry) { return entry.id == parent; });
-            if (found == m_folders.cend()) break;
-            parent = found->parentId;
+            parent = parents.value(parent);
         }
         if (!cycle && items.contains(f.parentId)) items[f.parentId]->addChild(items[f.id]);
         else m_tree->addTopLevelItem(items[f.id]);
     }
-    m_tree->collapseAll();
 }
 void FolderComboBox::showPopup()
 {
     if (!isEnabled()) return;
+    if (!m_popup) buildPopup();
+    if (m_tree->topLevelItemCount() == 0) populateTree();
     m_tree->collapseAll(); // Every selection starts at the first directory level.
     m_tree->clearSelection();
     const QRect available = screen()->availableGeometry();

@@ -1,0 +1,16 @@
+{
+  "generator": "Built-in image_gen",
+  "purpose": "夜航前端风格库的测试项目。两张原创生成图片：网页参考稿与配套主视觉。",
+  "assets": [
+    {
+      "file": "assets/reference.png",
+      "role": "webpage reference",
+      "prompt": "Use case: ui-mockup. Asset type: original desktop website design reference to be faithfully recreated in HTML for a Chinese design archive demo. Create one polished full-page website screenshot, front view, 1440x1024 landscape, no surrounding device, no browser chrome, no annotations. Brand text exactly '月湾旅记' and small 'MOONBAY JOURNAL'. Calm editorial travel journal about moonlit coastal retreats. Deep midnight blue background #091724, cool ivory typography, muted cyan #89CFDF, tiny warm sand #D6BE90 accents. Header has moon-circle simple icon, brand left, navigation '目的地' '旅途札记' '关于月湾', right small outlined button '收藏此刻'. Hero two-column: left small '把脚步，交给月光', large elegant Chinese heading exactly '沿着海岸，慢慢出发。', two short muted lines '收藏安静的海湾与山间小屋。' '让每一次停留，都有值得记下的风景。', rounded cyan action '探索目的地' and secondary text '阅读旅途札记 →'. Right large rounded image of a small warmly lit seaside cabin on a rocky moonlit cove, a calm dark blue sea, distant mountains, a small crescent moon, subtle stars, cinematic painterly illustration. Lower section heading '下一站，留给喜欢的风景' and small filter chips '全部' '海岸' '山林'. Three restrained landscape cards in a row with rounded images in coordinated moonlit styles, names '月湾海岸' '雾林小屋' '潮汐灯塔', simple labels '海岸 · 慢旅行', '山林 · 周末', '海岸 · 夜色'. Clean typography and readable spacing, high-quality contemporary website, no gradients in UI panels, no busy decoration, no watermarks, no logos of existing brands."
+    },
+    {
+      "file": "assets/moonbay.png",
+      "role": "website hero artwork",
+      "prompt": "Use case: stylized-concept. Asset type: original website hero landscape illustration, wide 16:9. Primary request: a quiet moonlit coastal retreat, a small timber cabin with warm golden light on a rocky cove, calm deep-blue sea, layered mountain silhouettes across the bay, a slim crescent moon and subtle stars. Scene: cabin on left third beneath a dark wind-sculpted tree, stone steps and rocks foreground, open moonlit water and distant coastline on right. Style: cinematic painterly realism, refined travel editorial mood, rich natural textures, understated atmospheric depth. Palette: midnight navy #091724, muted ocean blue, soft moon silver, small amber window lights. This is the matching artwork for the fictional Chinese travel journal 月湾旅记 / MOONBAY JOURNAL. No text, no typography, no UI, no watermark, no visible people, no collage; one continuous landscape."
+    }
+  ]
+}

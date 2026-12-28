@@ -1,5 +1,6 @@
 #pragma once
 #include "Database.h"
+#include <QHash>
 #include <QJsonObject>
 #include <QSqlDatabase>
 
@@ -54,9 +55,9 @@ public:
     }
     static bool initialize(QSqlDatabase& database, QString* error);
     bool capture(qint64 noteId, const QString& reason, QString* error = nullptr, bool pinned = false,
-        const QString& label = {});
+        const QString& label = {}, qint64* versionId = nullptr);
     bool captureSnapshot(const NoteSnapshot& snapshot, const QString& reason, QString* error = nullptr,
-        bool pinned = false, const QString& label = {});
+        bool pinned = false, const QString& label = {}, qint64* versionId = nullptr);
     QList<NoteVersion> versions(qint64 noteId, QString* error = nullptr) const;
     std::optional<NoteSnapshot> version(qint64 versionId, QString* error = nullptr) const;
     std::optional<NoteSnapshot> snapshot(
@@ -78,7 +79,7 @@ public:
     bool recordPosition(qint64 noteId, int cursor, int scroll, bool opened, QString* error = nullptr,
         bool sourceMode = false);
     bool setPinned(qint64 noteId, bool pinned, QString* error = nullptr);
-    QList<NoteActivity> activities() const;
+    QHash<qint64, NoteActivity> listActivity(bool includeRecent, QString* error = nullptr) const;
     QList<NoteTemplate> templates(QString* error = nullptr) const;
     qint64 saveTemplate(const QString& name, const NoteSnapshot& snapshot, QString* error = nullptr);
     bool deleteTemplate(qint64 id, QString* error = nullptr);
@@ -91,8 +92,11 @@ public:
     QString linkedFolderPath(qint64 folderId) const;
     bool relinkFolder(
         qint64 folderId, const QString& directory, QString* error = nullptr, int* linkedFiles = nullptr);
+    bool preserveFolder(qint64 folderId, QString* error = nullptr, int* linkedFiles = nullptr,
+        const QStringList& resources = {});
 
 private:
+    bool pruneAfterWrite(qint64 noteId, QString* error);
     QSqlDatabase connection() const;
     Database& m_database;
 };

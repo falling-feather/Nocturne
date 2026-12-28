@@ -9,6 +9,7 @@
 #include <QFileInfo>
 #include <QImageReader>
 #include <QBuffer>
+#include <QCoreApplication>
 #include <QJsonArray>
 #include <QJsonDocument>
 #include <QSaveFile>
@@ -58,8 +59,13 @@ QString readText(const QString& path)
 
 namespace AiExchange
 {
+QString mcpExecutable()
+{
+    return QDir(QCoreApplication::applicationDirPath()).filePath("NocturneMcp.exe");
+}
 QString markdown(const NoteSnapshot& snapshot)
 {
+    if(QFileInfo(snapshot.sourcePath).suffix().compare("pdf",Qt::CaseInsensitive)==0)return snapshot.note.plainText;
     if (!snapshot.sourcePath.isEmpty())
         if (auto source = SourceFile::decode(snapshot.sourceBytes))
             return source->text;

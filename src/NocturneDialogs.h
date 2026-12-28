@@ -5,6 +5,7 @@
 #include <QMessageBox>
 #include <QColor>
 #include <QStringList>
+#include "ManagedStorage.h"
 
 class QVBoxLayout;
 
@@ -21,6 +22,7 @@ private:
 };
 
 namespace NocturneDialogs {
+std::optional<StorageMode> chooseStorage(QWidget* parent, const QString& subject);
 void decorate(QDialog* dialog);
 QMessageBox::StandardButton information(QWidget* parent, const QString& title, const QString& text);
 QMessageBox::StandardButton critical(QWidget* parent, const QString& title, const QString& text);

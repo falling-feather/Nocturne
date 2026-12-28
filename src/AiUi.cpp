@@ -1,11 +1,16 @@
 #include "MainWindow.h"
 #include "AiExchange.h"
+#include "MemoryLibrary.h"
 #include "WorkspaceStore.h"
 #include "FolderComboBox.h"
 #include "DocumentImporter.h"
 #include "NoteEditor.h"
 #include "NocturneDialogs.h"
 #include "TextDiff.h"
+#include "DiffView.h"
+#if NOCTURNE_ENABLE_REVIEW_TARGETS
+#include "ReviewTarget.h"
+#endif
 #include <QAction>
 #include <QApplication>
 #include <QCheckBox>
@@ -107,7 +112,10 @@ void MainWindow::showAiHandoff()
     auto* proposals = new QListWidget(review);
     proposals->setObjectName("proposalList");
     reviewLayout->addWidget(proposals);
-    auto* proposalDiff = new QPlainTextEdit(review);
+#if NOCTURNE_ENABLE_REVIEW_TARGETS
+    auto* reviewTarget=new ReviewTarget("handoff",review);reviewLayout->addWidget(reviewTarget);
+#endif
+    auto* proposalDiff = new DiffView(review);
     proposalDiff->setObjectName("proposalDiff");
     proposalDiff->setReadOnly(true);
     reviewLayout->addWidget(proposalDiff, 1);
@@ -265,7 +273,7 @@ void MainWindow::showAiHandoff()
             const QString text
                 = QStringLiteral("[mcp_servers.nocturne]\ncommand = %1\nargs = [\"--mcp\", \"--session\", "
                                  "%2]\nstartup_timeout_sec = 10\ntool_timeout_sec = 60\n")
-                      .arg(quoted(QCoreApplication::applicationFilePath()), quoted(sessionFile));
+                      .arg(quoted(AiExchange::mcpExecutable()), quoted(sessionFile));
             QApplication::clipboard()->setText(text);
             status->setText(QStringLiteral("已复制 Codex TOML 配置。合并到 Codex 配置后重载 MCP 连接。"));
         });
@@ -278,7 +286,7 @@ void MainWindow::showAiHandoff()
                 return;
             }
             const QJsonObject command {
-                { "command", QDir::toNativeSeparators(QCoreApplication::applicationFilePath()) },
+                { "command", QDir::toNativeSeparators(AiExchange::mcpExecutable()) },
                 { "args", QJsonArray { "--mcp", "--session", QDir::toNativeSeparators(sessionFile) } }
             };
             const auto configuration
@@ -396,31 +404,6 @@ void MainWindow::showAiHandoff()
                 status->setText(QStringLiteral("此选区只读，不能应用修改。"));
                 return;
             }
-            const qint64 id = selectedEntry.value("id").toString().toLongLong();
-            const auto current = m_database->note(id, &error);
-            if (!current || current->title != selectedEntry.value("title").toString())
-            {
-                status->setText(QStringLiteral("笔记已变化或不再存在，请重新交接。"));
-                return;
-            }
-            const auto linked = m_database->linkedSource(id);
-            if (linked)
-            {
-                const auto source = SourceFile::read(linked->sourcePath, &error);
-                if (!source
-                    || QString::fromLatin1(source->hash.toHex())
-                        != selectedEntry.value("sourceHash").toString())
-                {
-                    status->setText(QStringLiteral("源文件已经变化，请重新交接，未应用旧建议。"));
-                    return;
-                }
-            }
-            else if (QString::fromLatin1(current->contentHash.toHex())
-                != selectedEntry.value("noteHash").toString())
-            {
-                status->setText(QStringLiteral("笔记已被编辑，未应用过期建议。"));
-                return;
-            }
             QString proposed = selectedProposal.value("markdown").toString();
             for (const auto& value : session.value("assets").toArray())
             {
@@ -431,37 +414,93 @@ void MainWindow::showAiHandoff()
                               original = asset.value("originalReference").toString();
                 AiExchange::replaceImageReference(proposed, exported, original);
             }
-            if (!WorkspaceStore(*m_database).capture(id, QStringLiteral("应用AI建议前"), &error, true))
+            if (!applyReviewedMarkdown(selectedEntry, proposed, &error)) { status->setText(error); return; }
+            const int row = proposals->currentRow();
+            if (row >= 0)
             {
-                status->setText(error);
-                return;
+                selectedProposal.insert("status", "applied");
+                QSaveFile file(proposalFiles[row]);
+                const auto bytes = QJsonDocument(selectedProposal).toJson(QJsonDocument::Indented);
+                if (file.open(QIODevice::WriteOnly))
+                {
+                    file.write(bytes);
+                    file.commit();
+                }
+            }
+            status->setText(QStringLiteral("已应用建议；修改前版本保留在航迹中。"));
+            refreshProposals();
+        });
+    connect(close, &QPushButton::clicked, &dialog, &QDialog::accept);
+    populate();
+    refreshProposals();
+    dialog.exec();
+}
+
+bool MainWindow::applyReviewedMarkdown(const QJsonObject& entry, const QString& proposed, QString* error)
+{
+    QString localError;
+    auto fail = [&](const QString& message) { if (error) *error=message; };
+    if(!saveCurrentNote()){
+        fail(QStringLiteral("当前编辑尚未保存，未覆盖编辑内容；请先处理保存问题，再重新审阅建议。"));return false;
+    }
+    if (entry.contains("libraryId") && !MemoryLibraryMcp::validateProposal(*m_database, entry, &localError)) { fail(localError); return false; }
+            const qint64 id = entry.value("id").toString().toLongLong();
+            const auto current = m_database->note(id, &localError);
+            if (!current || current->title != entry.value("title").toString())
+            {
+                fail(QStringLiteral("笔记已变化或不再存在，请重新交接。"));
+                return false;
+            }
+            const auto linked = m_database->linkedSource(id);
+            if (linked)
+            {
+                const auto source = SourceFile::read(linked->sourcePath, &localError);
+                if (!source
+                    || QString::fromLatin1(source->hash.toHex())
+                        != entry.value("sourceHash").toString())
+                {
+                    fail(QStringLiteral("源文件已经变化，请重新交接，未应用旧建议。"));
+                    return false;
+                }
+            }
+            else if (QString::fromLatin1(current->contentHash.toHex())
+                != entry.value("noteHash").toString())
+            {
+                fail(QStringLiteral("笔记已被编辑，未应用过期建议。"));
+                return false;
+            }
+            if (!WorkspaceStore(*m_database).capture(id, QStringLiteral("应用AI建议前"), &localError, true))
+            {
+                fail(localError);
+                return false;
             }
             openNoteById(id);
             if (m_currentNoteId != id)
-                return;
+                return false;
             if (m_linkedSource)
             {
                 if (!m_sourceSnapshot
-                    || m_linkedSource->sourcePath != selectedEntry.value("sourcePath").toString()
+                    || m_linkedSource->sourcePath != entry.value("sourcePath").toString()
                     || QString::fromLatin1(m_sourceSnapshot->hash.toHex())
-                        != selectedEntry.value("sourceHash").toString())
+                        != entry.value("sourceHash").toString())
                 {
-                    status->setText(QStringLiteral("打开文档时源文件发生了变化，请重新交接。"));
-                    return;
+                    fail(QStringLiteral("打开文档时源文件发生了变化，请重新交接。"));
+                    return false;
                 }
             }
             else if (QString::fromLatin1(m_currentContentHash.toHex())
-                != selectedEntry.value("noteHash").toString())
+                != entry.value("noteHash").toString())
             {
-                status->setText(QStringLiteral("打开文档时版本发生了变化，未应用旧建议。"));
-                return;
+                fail(QStringLiteral("打开文档时版本发生了变化，未应用旧建议。"));
+                return false;
             }
+            if (entry.contains("libraryId") && !MemoryLibraryMcp::validateProposal(*m_database, entry, &localError)) { fail(localError); return false; }
             if (current->kind == "sticky")
             {
-                if (m_database->saveStickyNote(id, proposed, &error) < 0)
+                if (m_database->saveStickyNote(id, proposed, &localError) < 0)
                 {
-                    status->setText(error);
-                    return;
+                    fail(localError);
+                    return false;
                 }
                 for (auto* sticky : m_stickyWindows)
                     if (sticky->noteId() == id)
@@ -471,16 +510,16 @@ void MainWindow::showAiHandoff()
             }
             else
             {
-                const bool onlySelection = selectedEntry.value("selection").toBool();
+                const bool onlySelection = entry.value("selection").toBool();
                 if (onlySelection)
                 {
                     auto* document = m_linkedSource ? m_sourceEditor->document() : m_editor->document();
-                    const int start = selectedEntry.value("selectionStart").toInt(),
-                              end = selectedEntry.value("selectionEnd").toInt();
+                    const int start = entry.value("selectionStart").toInt(),
+                              end = entry.value("selectionEnd").toInt();
                     if (start < 0 || end <= start || end >= document->characterCount())
                     {
-                        status->setText(QStringLiteral("选区位置无效，未应用修改。"));
-                        return;
+                        fail(QStringLiteral("选区位置无效，未应用修改。"));
+                        return false;
                     }
                     QTextCursor target(document);
                     target.setPosition(start);
@@ -508,28 +547,11 @@ void MainWindow::showAiHandoff()
                 scheduleSave();
                 if (!saveCurrentNote())
                 {
-                    status->setText(QStringLiteral("建议仍保留，写入未完成；请处理编辑器中的冲突状态。"));
-                    return;
+                    fail(QStringLiteral("建议仍保留，写入未完成；请处理编辑器中的冲突状态。"));
+                    return false;
                 }
             }
-            WorkspaceStore(*m_database).capture(id, QStringLiteral("AI建议（用户确认）"), &error, true);
-            const int row = proposals->currentRow();
-            if (row >= 0)
-            {
-                selectedProposal.insert("status", "applied");
-                QSaveFile file(proposalFiles[row]);
-                const auto bytes = QJsonDocument(selectedProposal).toJson(QJsonDocument::Indented);
-                if (file.open(QIODevice::WriteOnly))
-                {
-                    file.write(bytes);
-                    file.commit();
-                }
-            }
-            status->setText(QStringLiteral("已应用建议；修改前版本保留在航迹中。"));
-            refreshProposals();
-        });
-    connect(close, &QPushButton::clicked, &dialog, &QDialog::accept);
-    populate();
-    refreshProposals();
-    dialog.exec();
+            if (!WorkspaceStore(*m_database).capture(id, QStringLiteral("AI建议（用户确认）"), &localError, true)) { fail(localError); return false; }
+            return true;
+
 }

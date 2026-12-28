@@ -1,9 +1,11 @@
 #include "MainWindow.h"
+#include "StyleFiles.h"
 #include "WorkspaceStore.h"
 #include "NoteEditor.h"
 #include "FolderComboBox.h"
 #include "NocturneDialogs.h"
 #include "TextDiff.h"
+#include "DiffView.h"
 #include "SourceFile.h"
 #include <QDateTimeEdit>
 #include <QDialogButtonBox>
@@ -34,6 +36,7 @@ namespace
 {
 QString snapshotText(const NoteSnapshot& value)
 {
+    if(QFileInfo(value.sourcePath).suffix().compare("pdf",Qt::CaseInsensitive)==0)return value.note.plainText;
     if (!value.sourcePath.isEmpty())
         if (auto source = SourceFile::decode(value.sourceBytes))
             return source->text;
@@ -90,7 +93,7 @@ void MainWindow::showHistory()
     auto* tabs = new QTabWidget(split);
     auto* preview = new NoteEditor(tabs);
     preview->setReadOnly(true);
-    auto* difference = new QPlainTextEdit(tabs);
+    auto* difference = new DiffView(tabs);
     difference->setReadOnly(true);
     difference->setObjectName("historyDiff");
     auto* source = new QPlainTextEdit(tabs);
@@ -160,7 +163,7 @@ void MainWindow::showHistory()
             preview->setHtml(selected->note.html);
             source->setPlainText(snapshotText(*selected));
             difference->setPlainText(TextDiff::unified(snapshotText(*selected), snapshotText(*current)));
-            restore->setEnabled(current->note.kind != "sticky"
+            restore->setEnabled(current->note.kind != "sticky"&&QFileInfo(current->sourcePath).suffix().compare("pdf",Qt::CaseInsensitive)!=0
                 && (current->sourcePath.isEmpty() || !selected->sourcePath.isEmpty()));
         });
     connect(checkpoint, &QPushButton::clicked, &dialog,
@@ -315,6 +318,7 @@ void MainWindow::showRecovery()
             "回收站保留夜航中的记录；外部路径移除不会删除磁盘源文件。恢复草稿和备份内容可另存为笔记。"),
         dialog.body());
     hint->setWordWrap(true);
+    hint->setObjectName("recoveryHint");
     layout->addWidget(hint);
     auto* modes = new QHBoxLayout;
     auto* trashButton = button(modes, dialog.body(), QStringLiteral("回收站"), "recoveryTrashTab");
@@ -555,17 +559,14 @@ void MainWindow::showRecovery()
                     const QUrl url(image.format.name());
                     if (!url.isLocalFile())
                         continue;
-                    const QString relative = url.toLocalFile().section("/attachments/", 1);
-                    if (relative.isEmpty())
-                        continue;
-                    const QString root = QDir(backupPath).filePath("attachments");
-                    const QString source = QDir::cleanPath(QDir(root).filePath(relative));
-                    if (!source.startsWith(QDir::cleanPath(root) + "/"))
-                    {
-                        missing.append(relative);
-                        continue;
-                    }
-                    if (!QFileInfo::exists(source))
+                    const QString local = QDir::fromNativeSeparators(url.toLocalFile());
+                    const auto attachment = local.indexOf("/attachments/", 0, Qt::CaseInsensitive);
+                    const auto library = local.indexOf("/library/", 0, Qt::CaseInsensitive);
+                    if (attachment < 0 && library < 0) continue;
+                    const QString relative = attachment >= 0 ? local.mid(attachment + 13) : local.mid(library + 9);
+                    const QString root = QDir(backupPath).filePath(attachment >= 0 ? "attachments" : "library");
+                    const QString source = StyleFiles::resolve(root, relative);
+                    if (source.isEmpty())
                     {
                         missing.append(relative);
                         continue;
@@ -574,7 +575,7 @@ void MainWindow::showRecovery()
                         = QDir(m_database->dataDirectory())
                               .filePath("attachments/recovered-" + QUuid::createUuid().toString(QUuid::Id128)
                                   + "." + QFileInfo(source).suffix());
-                    if (!QFile::copy(source, destination))
+                    if (!QDir().mkpath(QFileInfo(destination).absolutePath()) || !QFile::copy(source, destination))
                     {
                         missing.append(relative);
                         continue;

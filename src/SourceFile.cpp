@@ -1,4 +1,5 @@
 #include "SourceFile.h"
+#include "DataLocation.h"
 #include <QCryptographicHash>
 #include <QDir>
 #include <QFile>
@@ -66,6 +67,9 @@ std::optional<SourceSnapshot> decode(const QByteArray& bytes, QString* error)
 {
     if (error)
         error->clear();
+    if(bytes.startsWith("%PDF-")){
+        fail(error,QStringLiteral("PDF 是只读文件，不作为文本解码或改写；请使用 PDF 阅读入口。"));return {};
+    }
     if (bytes.size() > maximumBytes)
     {
         fail(error, QStringLiteral("文档超过 8 MiB 上限。"));
@@ -133,7 +137,10 @@ std::optional<SourceSnapshot> read(const QString& path, QString* error)
 {
     if (error)
         error->clear();
-    const QFileInfo info(path);
+    const QFileInfo info(DataLocation::mapPath(path));
+    if(info.suffix().compare("pdf",Qt::CaseInsensitive)==0){
+        fail(error,QStringLiteral("PDF 为只读文档，当前接口不提取或修改 PDF 正文。"));return {};
+    }
     if (!info.isFile())
     {
         fail(error, QStringLiteral("源文件不存在：%1").arg(path));
@@ -221,6 +228,9 @@ QByteArray encode(const QString& text, const SourceSnapshot& baseline, QString* 
 SourceWriteResult write(const SourceSnapshot& baseline, const QString& text, const QString& recoveryDirectory)
 {
     SourceWriteResult result;
+    if(QFileInfo(baseline.path).suffix().compare("pdf",Qt::CaseInsensitive)==0||baseline.bytes.startsWith("%PDF-")){
+        result.error=QStringLiteral("PDF 不通过文本编辑接口改写，文件保持原样。");return result;
+    }
     result.bytes = encode(text, baseline, &result.error);
     if (!result.error.isEmpty())
         return result;

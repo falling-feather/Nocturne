@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'self'; script-src 'self'; img-src 'self' data:; connect-src 'self'; base-uri 'none'; form-action 'none'">
+  <title>月湾旅记 · 夜航测试项目</title>
+  <link rel="stylesheet" href="style.css">
+  <script type="module" src="app.js"></script>
+</head>
+<body>
+  <header class="header">
+    <a class="brand" href="#home" aria-label="月湾旅记首页"><span class="moon" aria-hidden="true"></span><span>月湾旅记<small>MOONBAY JOURNAL</small></span></a>
+    <nav aria-label="主导航"><a href="#destinations">目的地</a><button id="journalNav">旅途札记</button><button id="aboutNav">关于月湾</button></nav>
+    <button class="save" id="saveMoment" aria-pressed="false">收藏此刻</button>
+  </header>
+  <main id="home">
+    <section class="hero" aria-labelledby="heroTitle">
+      <div class="hero-copy"><p class="eyebrow">把脚步，交给月光</p><h1 id="heroTitle">沿着海岸，<br>慢慢出发。</h1><p class="intro">收藏安静的海湾与山间小屋。<br>让每一次停留，都有值得记下的风景。</p><div class="actions"><a class="primary" href="#destinations">探索目的地 <span>→</span></a><button class="text-button" id="journalHero">阅读旅途札记 <span>→</span></button></div></div>
+      <figure class="hero-image"><img src="assets/moonbay.png" alt="月夜的海湾，岸边木屋亮着温暖的灯，远方山峦映在海面上。"><figcaption>月光落在海面，也落在归途。</figcaption></figure>
+    </section>
+    <section class="collection" id="destinations" aria-labelledby="collectionTitle">
+      <div class="section-heading"><h2 id="collectionTitle">下一站，留给喜欢的风景</h2><div class="filters" role="group" aria-label="目的地分类"><button data-filter="all" aria-pressed="true">全部</button><button data-filter="coast" aria-pressed="false">海岸</button><button data-filter="forest" aria-pressed="false">山林</button></div></div>
+      <div class="destinations">
+        <button class="destination" data-category="coast" data-destination="moonbay"><span class="card-art coast-art" role="img" aria-label="月湾海岸的月光与海浪"></span><span class="card-title">月湾海岸</span><span class="card-meta">海岸 · 慢旅行</span><span class="card-arrow" aria-hidden="true">↗</span></button>
+        <button class="destination" data-category="forest" data-destination="forest"><span class="card-art forest-art" role="img" aria-label="群山间雾气环绕的小木屋"></span><span class="card-title">雾林小屋</span><span class="card-meta">山林 · 周末</span><span class="card-arrow" aria-hidden="true">↗</span></button>
+        <button class="destination" data-category="coast" data-destination="lighthouse"><span class="card-art lighthouse-art" role="img" aria-label="海岸上亮着灯的灯塔"></span><span class="card-title">潮汐灯塔</span><span class="card-meta">海岸 · 夜色</span><span class="card-arrow" aria-hidden="true">↗</span></button>
+      </div><p class="filter-result" id="filterResult" aria-live="polite">三处风景，等一次出发。</p>
+    </section>
+  </main>
+  <footer><span>月湾旅记 · 把风景留在心里</span><span>夜航前端风格库 / 测试 · 原创参考稿复刻</span></footer>
+  <dialog id="destinationDialog" aria-labelledby="detailTitle"><button id="closeDetail" class="close-dialog" aria-label="关闭明细">×</button><div class="detail-art" id="detailArt"></div><div class="detail-content"><p class="eyebrow" id="detailTag"></p><h2 id="detailTitle"></h2><p id="detailText"></p><button class="primary" id="keepDestination">记下这个目的地</button><p class="detail-note" id="detailNote" aria-live="polite"></p></div></dialog>
+  <div class="toast" id="toast" role="status" hidden></div>
+</body>
+</html>

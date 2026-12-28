@@ -23,6 +23,7 @@ struct HandoffSelection
 };
 namespace AiExchange
 {
+QString mcpExecutable();
 QString markdown(const NoteSnapshot& snapshot);
 void replaceImageReference(QString& markdown, const QString& before, const QString& after);
 HandoffResult create(Database& database, const QList<qint64>& ids, const QString& parentDirectory,

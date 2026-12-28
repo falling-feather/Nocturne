@@ -17,6 +17,8 @@ protected:
     bool eventFilter(QObject* watched, QEvent* event) override;
 private:
     void selectTreeItem();
+    void buildPopup();
+    void populateTree();
     QFrame* m_popup = nullptr;
     QTreeWidget* m_tree = nullptr;
     QList<FolderRecord> m_folders;

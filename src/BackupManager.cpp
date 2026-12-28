@@ -1,4 +1,6 @@
 #include "BackupManager.h"
+#include "ManagedStorage.h"
+#include "StorageSpace.h"
 
 #include <QCoreApplication>
 #include <QDir>
@@ -15,6 +17,7 @@
 #include <QUuid>
 
 #include <algorithm>
+#include <limits>
 #include <utility>
 
 namespace {
@@ -55,7 +58,7 @@ bool copyAttachmentTree(const QString& source,
     while (iterator.hasNext()) {
         const QString sourcePath = iterator.next();
         const QFileInfo info = iterator.fileInfo();
-        if (info.isSymLink())
+        if (info.isSymLink() || info.isJunction())
             continue;
 
         const QString relativePath = sourceDirectory.relativeFilePath(sourcePath);
@@ -166,10 +169,12 @@ bool writeManifest(const QString& directory,
                    int attachmentFileCount,
                    qint64 attachmentBytes,
                    qint64 databaseBytes,
+                   int libraryFileCount,
+                   qint64 libraryBytes,
                    QString* error)
 {
     QJsonObject manifest;
-    manifest.insert(QStringLiteral("formatVersion"), 1);
+    manifest.insert(QStringLiteral("formatVersion"), 2);
     manifest.insert(QStringLiteral("application"), QStringLiteral("Nocturne"));
     manifest.insert(QStringLiteral("applicationVersion"),
                     QCoreApplication::applicationVersion());
@@ -183,6 +188,9 @@ bool writeManifest(const QString& directory,
                     QString::fromLatin1(kAttachmentsDirectory));
     manifest.insert(QStringLiteral("attachmentFileCount"), attachmentFileCount);
     manifest.insert(QStringLiteral("attachmentBytes"), QString::number(attachmentBytes));
+    manifest.insert(QStringLiteral("libraryDirectory"), QStringLiteral("library"));
+    manifest.insert(QStringLiteral("libraryFileCount"), libraryFileCount);
+    manifest.insert(QStringLiteral("libraryBytes"), QString::number(libraryBytes));
 
     QSaveFile file(QDir(directory).filePath(QString::fromLatin1(kManifestFile)));
     if (!file.open(QIODevice::WriteOnly)
@@ -204,14 +212,20 @@ QRegularExpression backupDirectoryPattern()
 bool hasRecognizedManifest(const QString& directory, BackupKind kind)
 {
     QFile file(QDir(directory).filePath(QString::fromLatin1(kManifestFile)));
-    if (!file.open(QIODevice::ReadOnly))
+    const QFileInfo manifestInfo(file);
+    if (!manifestInfo.isFile() || manifestInfo.isSymLink() || manifestInfo.size() > 64 * 1024
+        || !file.open(QIODevice::ReadOnly))
         return false;
     QJsonParseError parseError;
     const QJsonDocument document = QJsonDocument::fromJson(file.readAll(), &parseError);
     if (parseError.error != QJsonParseError::NoError || !document.isObject())
         return false;
     const QJsonObject manifest = document.object();
-    return manifest.value(QStringLiteral("formatVersion")).toInt() == 1
+    const auto format = manifest.value(QStringLiteral("formatVersion")).toInt();
+    const QFileInfo db(QDir(directory).filePath(QString::fromLatin1(kDatabaseFile)));
+    return (format == 1 || format == 2)
+        && db.isFile() && !db.isSymLink() && db.size() > 0
+        && db.size() == manifest.value("databaseBytes").toVariant().toLongLong()
         && manifest.value(QStringLiteral("application")).toString()
             == QStringLiteral("Nocturne")
         && manifest.value(QStringLiteral("kind")).toString() == kindName(kind)
@@ -224,22 +238,13 @@ int pruneBackups(const QString& root, BackupKind kind, int retentionLimit)
     if (retentionLimit < 1)
         return 0;
 
-    const QString expectedKind = kindName(kind);
-    const QRegularExpression pattern = backupDirectoryPattern();
     QList<QFileInfo> candidates;
     const QFileInfoList entries = QDir(root).entryInfoList(
         QDir::Dirs | QDir::NoDotAndDotDot,
         QDir::Name);
     for (const QFileInfo& entry : entries) {
-        if (entry.isSymLink())
-            continue;
-        const QRegularExpressionMatch match = pattern.match(entry.fileName());
-        if (!match.hasMatch() || match.captured(1) != expectedKind)
-            continue;
-        if (!hasRecognizedManifest(entry.absoluteFilePath(), kind)) {
-            continue;
-        }
-        candidates.append(entry);
+        if (BackupManager::snapshotKind(entry) == kind)
+            candidates.append(entry);
     }
 
     std::sort(candidates.begin(), candidates.end(),
@@ -257,14 +262,27 @@ int pruneBackups(const QString& root, BackupKind kind, int retentionLimit)
 }
 } // namespace
 
-BackupManager::BackupManager(QString dataDirectory)
-    : m_dataDirectory(QDir::cleanPath(std::move(dataDirectory)))
+BackupManager::BackupManager(QString dataDirectory, QString backupDirectory)
+    : m_dataDirectory(QDir::cleanPath(std::move(dataDirectory))), m_backupDirectory(std::move(backupDirectory))
 {
 }
 
 QString BackupManager::backupRoot() const
 {
-    return QDir(m_dataDirectory).filePath(QStringLiteral("backups"));
+    return m_backupDirectory.isEmpty() ? QDir(m_dataDirectory).filePath(QStringLiteral("backups")) : m_backupDirectory;
+}
+
+std::optional<BackupKind> BackupManager::snapshotKind(const QFileInfo& directory)
+{
+    if (!directory.isDir() || directory.isSymLink() || directory.isJunction())
+        return std::nullopt;
+    static const auto pattern = backupDirectoryPattern();
+    const auto match = pattern.match(directory.fileName());
+    if (!match.hasMatch()) return std::nullopt;
+    const auto kind = match.captured(1) == "auto" ? BackupKind::Automatic : BackupKind::Manual;
+    if (!hasRecognizedManifest(directory.absoluteFilePath(), kind))
+        return std::nullopt;
+    return kind;
 }
 
 bool BackupManager::hasAutomaticBackupForDate(const QDate& localDate) const
@@ -277,12 +295,8 @@ bool BackupManager::hasAutomaticBackupForDate(const QDate& localDate) const
         QStringList{prefix + QStringLiteral("*")},
         QDir::Dirs | QDir::NoDotAndDotDot,
         QDir::Name);
-    const QRegularExpression pattern = backupDirectoryPattern();
     for (const QFileInfo& entry : entries) {
-        if (!entry.isSymLink()
-            && pattern.match(entry.fileName()).hasMatch()
-            && hasRecognizedManifest(entry.absoluteFilePath(),
-                                     BackupKind::Automatic)) {
+        if (snapshotKind(entry) == BackupKind::Automatic) {
             return true;
         }
     }
@@ -297,6 +311,9 @@ BackupResult BackupManager::create(BackupKind kind,
     const QDateTime createdAt = now.isValid() ? now : QDateTime::currentDateTime();
     const QDateTime localCreatedAt = createdAt.toLocalTime();
     const QString root = backupRoot();
+    if (ManagedStorage::hasPathLink(root)) {
+        result.error = QStringLiteral("备份目录不能使用符号链接或目录联接。"); return result;
+    }
     if (!QDir().mkpath(root)) {
         result.error = QStringLiteral("无法创建备份根目录：%1").arg(root);
         return result;
@@ -357,6 +374,22 @@ BackupResult BackupManager::create(BackupKind kind,
     }
 
     int schemaVersion = 0;
+    int libraryFileCount = 0;
+    qint64 libraryBytes = 0;
+    const auto sourceLibrary = QDir(m_dataDirectory).filePath("library");
+    if (QFileInfo::exists(sourceLibrary)) {
+        ContentCopyOptions options;
+        options.maxFiles = std::numeric_limits<int>::max();
+        options.maxBytes = std::numeric_limits<qint64>::max();
+        options.skipGenerated = false;
+        if (!ManagedStorage::copyTree(sourceLibrary, QDir(partialDirectory).filePath("library"),
+            options, &libraryFileCount, &libraryBytes, &error)) return fail(error);
+    }
+    // Compression is optional. The normal integrity check and manifest apply
+    // to the final files, irrespective of the volume's compression support.
+    const auto compression = StorageSpace::compressNewSnapshot(partialDirectory);
+    result.savedBytes = compression.saved;
+    result.compressionSkipped = compression.skipped;
     if (!validateDatabaseSnapshot(snapshotPath, &schemaVersion, &error))
         return fail(error);
 
@@ -368,6 +401,8 @@ BackupResult BackupManager::create(BackupKind kind,
                        attachmentFileCount,
                        attachmentBytes,
                        databaseBytes,
+                       libraryFileCount,
+                       libraryBytes,
                        &error)) {
         return fail(error);
     }

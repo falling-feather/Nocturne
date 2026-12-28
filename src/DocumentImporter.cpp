@@ -1,4 +1,6 @@
 #include "DocumentImporter.h"
+#include "PdfDocument.h"
+#include "DataLocation.h"
 #include "Database.h"
 #include "WorkspaceStore.h"
 #include "BackupManager.h"
@@ -47,7 +49,7 @@ void copyImages(QTextDocument& document, const QString& sourceDirectory, const Q
     for (auto& image : images) {
         QUrl url(image.format.name());
         if (!url.isRelative() && !url.isLocalFile()) continue;
-        const QString source = url.isRelative() ? QDir(sourceDirectory).absoluteFilePath(url.toString()) : url.toLocalFile();
+        const QString source = DataLocation::mapPath(url.isRelative() ? QDir(sourceDirectory).absoluteFilePath(url.toString()) : url.toLocalFile());
         const QFileInfo info(source);
         if (!info.isFile() || info.size() > 20 * 1024 * 1024) continue;
         QFile file(source);
@@ -79,8 +81,8 @@ void resolveImages(QTextDocument& document, const QString& sourceDirectory)
     for (auto& image : images) {
         const QUrl url(image.format.name());
         if (!url.isRelative() && !url.isLocalFile()) continue;
-        const QString source = url.isRelative()
-            ? QDir(sourceDirectory).absoluteFilePath(url.toString()) : url.toLocalFile();
+        const QString source = DataLocation::mapPath(url.isRelative()
+            ? QDir(sourceDirectory).absoluteFilePath(url.toString()) : url.toLocalFile());
         if (!QFileInfo::exists(source)) continue;
         image.format.setName(QUrl::fromLocalFile(QFileInfo(source).absoluteFilePath()).toString());
         QTextCursor cursor(&document); cursor.setPosition(image.start);
@@ -129,6 +131,11 @@ bool DocumentImporter::readDocument(const QString& sourcePath, QString* html,
     if (error) error->clear();
     const QFileInfo info(sourcePath);
     if (!info.isFile()) { if (error) *error = QStringLiteral("源文件不存在：%1").arg(sourcePath); return false; }
+    if(info.suffix().compare("pdf",Qt::CaseInsensitive)==0){
+        const auto pdf=PdfDocument::inspect(sourcePath,error);
+        if(!pdf)return false;
+        PdfDocument::describe(*pdf,html,plainText);return true;
+    }
     if (info.size() > 8 * 1024 * 1024) { if (error) *error = QStringLiteral("超过单文件 8 MiB 上限"); return false; }
     QFile file(info.canonicalFilePath());
     if (!file.open(QIODevice::ReadOnly)) { if (error) *error = file.errorString(); return false; }
@@ -159,9 +166,50 @@ void DocumentImporter::run()
 {
     Database database; QString error;
     if (!database.open(&error)) { errors.append(error); return; }
+    runWithDatabase(database);
+}
+
+void DocumentImporter::runWithDatabase(Database& database)
+{
+    QString error;
+    QHash<qint64,LinkedSourceRecord> previousSources;
+    QSet<qint64> existingFolders;
+    QSet<QString> checkedRoots;
+    if(m_collectChanges)for(const auto& folder:database.listFolders())existingFolders.insert(folder.id);
+    auto inside=[](const QString& path,const QString& root){return path.compare(root,Qt::CaseInsensitive)==0
+        ||path.startsWith(root.endsWith('/')?root:root+'/',Qt::CaseInsensitive);};
+    auto label=[&](const QString& path){
+        QString root;
+        for(auto it=m_rootLabels.cbegin();it!=m_rootLabels.cend();++it)
+            if(inside(path,it.key())&&it.key().size()>root.size())root=it.key();
+        if(root.isEmpty())return QFileInfo(path).fileName();
+        const auto relative=QDir(root).relativeFilePath(path);
+        return m_rootLabels.value(root)+(relative=="."?QString():QStringLiteral(" / ")+relative);
+    };
     struct Pending { QString path; qint64 parent; int depth; QString scope; };
     QList<Pending> pending;
-    for (const auto& path : m_paths) pending.append({path, m_rootParents.value(path,qMax<qint64>(0, m_parentFolder)), 0, QFileInfo(path).canonicalFilePath()});
+    for (const auto& path : m_paths) {
+        if (isInterruptionRequested()) break;
+        QString target = path;
+        if (m_managed) {
+            ManagedStorage storage(database);
+            const auto resources = !storage.fromSource(path, ContentKind::Documents) && !storage.containing(path)
+                ? localResources(path, &error) : QStringList();
+            if (!error.isEmpty()) { errors.append(error); error.clear(); continue; }
+            emit progress(imported, skipped, QStringLiteral("保存副本：") + QFileInfo(path).fileName());
+            const auto saved = storage.preserve(path, ContentKind::Documents, resources, &error);
+            if (!saved) { errors.append(error); error.clear(); continue; }
+            target = saved->path;
+        }
+        const auto canonical=QFileInfo(target).canonicalFilePath();
+        if(m_collectChanges){
+            const auto key=canonical.isEmpty()?QDir::cleanPath(target):canonical;
+            m_rootLabels.insert(key,m_rootLabels.value(path,QFileInfo(path).fileName()));
+            for(const auto& source:database.linkedSourcesUnder(target,&error))previousSources.insert(source.noteId,source);
+            if(!error.isEmpty()){errors.append(error);error.clear();continue;}
+        }
+        pending.append({target, m_rootParents.value(path,qMax<qint64>(0, m_parentFolder)), 0, canonical});
+    }
     QSet<QString> visited;
     const QSet<QString> ignored = {".git", ".svn", "node_modules", ".venv", ".idea", ".vs",
         "vendor", "third_party", "resources", "assets", "images", "attachments",
@@ -170,8 +218,8 @@ void DocumentImporter::run()
         const Pending task = pending.takeLast();
         const QFileInfo info(task.path);
         const QString canonical = info.canonicalFilePath();
-        if (canonical.isEmpty() || info.isSymLink()) {
-            if (task.depth == 0) errors.append(info.fileName() + QStringLiteral("：目录不存在或是符号链接，未刷新。"));
+        if (canonical.isEmpty() || info.isSymLink() || info.isJunction()) {
+            if (task.depth == 0) errors.append(label(task.path) + QStringLiteral("：目录不存在或是符号链接，未刷新。"));
             ++skipped; continue;
         }
         if (canonical.compare(task.scope, Qt::CaseInsensitive) != 0
@@ -180,16 +228,30 @@ void DocumentImporter::run()
         }
         if (visited.contains(canonical.toCaseFolded())) { ++skipped; continue; }
         visited.insert(canonical.toCaseFolded());
+        if(m_collectChanges&&m_linkSources){
+            const auto owned=ManagedStorage(database).fromSource(canonical,ContentKind::Documents);
+            if(owned&&owned->path.compare(canonical,Qt::CaseInsensitive)!=0){
+                ++skipped;
+                if(!QFileInfo::exists(owned->path))errors.append(label(canonical)+QStringLiteral("：已有夜航副本不可用，原件未重复导入。"));
+                continue;
+            }
+        }
         if (info.isDir()) {
-            if (task.depth > 48) { errors.append(info.fileName() + QStringLiteral("：目录层级超过 48 层")); continue; }
+            if(!QDir(canonical).isReadable()){errors.append(label(canonical)+QStringLiteral("：目录不可读，未刷新。"));continue;}
+            if (task.depth > 48) { errors.append(label(canonical) + QStringLiteral("：目录层级超过 48 层")); continue; }
             if (ignored.contains(info.fileName())) { ++skipped; continue; }
             const QString folderName = task.depth == 0 && !m_rootNameOverride.isEmpty()
                 ? m_rootNameOverride
                 : (info.fileName().isEmpty() ? QStringLiteral("导入文档") : info.fileName());
             const qint64 folder = m_linkSources
-                ? database.ensureLinkedFolder(canonical, folderName, task.parent, &error)
+                ? database.ensureLinkedFolder(canonical, folderName, task.parent, &error, m_libraryScope)
                 : database.ensureImportedFolder(canonical, folderName, task.parent, &error);
-            if (!folder) { errors.append(info.fileName() + "：" + error); continue; }
+            if (!folder) { errors.append(label(canonical) + "：" + error); continue; }
+            if(m_collectChanges){
+                if(task.depth==0)checkedRoots.insert(canonical);
+                if(!existingFolders.contains(folder))changes.append({DocumentChangeKind::FolderAdded,canonical,label(canonical)});
+                existingFolders.insert(folder);
+            }
             if (m_linkSources && m_registerScanRoots && task.depth == 0
                 && !WorkspaceStore(database).setRefreshRoot(canonical, true, &error)) {
                 errors.append(error); continue;
@@ -203,35 +265,95 @@ void DocumentImporter::run()
             continue;
         }
         const QString extension = info.suffix().toLower();
-        if (!QStringList{"md", "markdown", "txt", "html", "htm"}.contains(extension)) { ++skipped; continue; }
-        if (info.size() > 8 * 1024 * 1024) { errors.append(info.fileName() + QStringLiteral("：超过单文件 8 MiB 上限")); continue; }
-        QFile file(canonical);
-        if (!file.open(QIODevice::ReadOnly)) { errors.append(info.fileName() + "：" + file.errorString()); continue; }
-        const QByteArray bytes = file.readAll();
-        if (file.error() != QFile::NoError) { errors.append(info.fileName() + "：" + file.errorString()); continue; }
-        bool decoded = false; const QString text = decodeText(bytes, &decoded);
-        if (!decoded || text.contains(QChar::Null)) { errors.append(info.fileName() + QStringLiteral("：无法识别文本编码")); continue; }
-        QTextDocument document;
-        document.setDefaultFont(QFont(NocturneUi::sansFamily(), 12));
-        if ((extension == "md" || extension == "markdown")
-            && !(m_linkSources && bytes.size() > 512 * 1024))
-            MathSupport::setMarkdown(document, text);
-        else if (extension == "html" || extension == "htm") document.setHtml(MathSupport::normalizeHtml(text));
-        else document.setPlainText(text);
-        if (m_linkSources)
-            resolveImages(document, info.absolutePath());
-        else
-            copyImages(document, info.absolutePath(), QDir(database.dataDirectory()).filePath("attachments"));
+        if (!QStringList{"md", "markdown", "txt", "html", "htm", "pdf"}.contains(extension)) { ++skipped; continue; }
+        const bool pdf=extension=="pdf";
+        QString html,plain;QByteArray bytes,hash;
+        if(pdf){
+            if(!m_linkSources){errors.append(label(canonical)+QStringLiteral("：PDF 请按原文件关联或保存副本导入。"));continue;}
+            const auto reference=PdfDocument::inspect(canonical,&error);
+            if(!reference){errors.append(label(canonical)+"："+error);continue;}
+            PdfDocument::describe(*reference,&html,&plain);hash=reference->hash;
+        }else{
+            if(!readDocument(canonical,&html,&plain,&bytes,&error)){errors.append(label(canonical)+"："+error);continue;}
+            hash=QCryptographicHash::hash(bytes,QCryptographicHash::Sha256);
+            if(!m_linkSources){
+                QTextDocument document;document.setHtml(html);
+                copyImages(document,info.absolutePath(),QDir(database.dataDirectory()).filePath("attachments"));
+                html=document.toHtml();plain=MathSupport::plainText(document);
+            }
+        }
         bool duplicate = false;
-        const QByteArray hash = QCryptographicHash::hash(bytes, QCryptographicHash::Sha256);
+        LinkedNoteChange change;
         const qint64 id = m_linkSources
-            ? database.linkNote(canonical, hash, extension, info.completeBaseName(), document.toHtml(), MathSupport::plainText(document), task.parent, &duplicate, &error,&bytes)
-            : database.importNote(canonical, hash, info.completeBaseName(), document.toHtml(), MathSupport::plainText(document), task.parent, &duplicate, &error);
-        if (!id) errors.append(info.fileName() + "：" + error);
+            ? database.linkNote(canonical, hash, extension, info.completeBaseName(), html,plain, task.parent, &duplicate, &error,pdf?nullptr:&bytes,m_libraryScope,m_collectChanges?&change:nullptr)
+            : database.importNote(canonical, hash, info.completeBaseName(),html,plain, task.parent, &duplicate, &error);
+        if (!id) errors.append(label(canonical) + "：" + error);
         else if (duplicate) ++skipped;
-        else { ++imported; lastNoteId = id; }
+        else {
+            ++imported; lastNoteId = id;
+            if(m_collectChanges)changes.append({change.kind,canonical,label(canonical),id,change.beforeVersion,change.afterVersion});
+        }
         emit progress(imported, skipped, info.fileName());
     }
+    if(m_collectChanges&&!isInterruptionRequested())
+        for(const auto& source:previousSources){
+            bool checked=false;
+            for(const auto& root:checkedRoots)if(inside(source.sourcePath,root)){checked=true;break;}
+            if(checked&&!QFileInfo(source.sourcePath).isFile())
+                changes.append({DocumentChangeKind::Missing,source.sourcePath,label(source.sourcePath),source.noteId});
+        }
+}
+
+QStringList DocumentImporter::localResources(const QString& file, QString* error)
+{
+    if (error) error->clear();
+    if(QFileInfo(file).suffix().compare("pdf",Qt::CaseInsensitive)==0&&QFileInfo(file).isFile())return {};
+    if (ManagedStorage::hasPathLink(file)) {
+        if (error) *error = QStringLiteral("文档路径包含链接，未读取。"); return {};
+    }
+    if (QFileInfo(file).isDir()) {
+        QStringList resources, pending{file};
+        ContentCopyOptions limits;
+        int files = 0, directories = 0;
+        qint64 bytes = 0;
+        while (!pending.isEmpty()) {
+            const auto directory = pending.takeLast();
+            if (++directories > limits.maxFiles) { if (error) *error = QStringLiteral("目录超过文档保存上限。"); return {}; }
+            for (const auto& entry : QDir(directory).entryInfoList(
+                     QDir::Files | QDir::Dirs | QDir::Hidden | QDir::System | QDir::NoDotAndDotDot, QDir::Name)) {
+                if (entry.isDir() && ManagedStorage::isGeneratedDirectory(entry.fileName())) continue;
+                if (entry.isSymLink() || entry.isJunction()) {
+                    if (error) *error = QStringLiteral("文档目录包含链接，未保存：%1").arg(entry.fileName()); return {};
+                }
+                if (entry.isDir()) { pending.append(entry.absoluteFilePath()); continue; }
+                if (++files > limits.maxFiles || (bytes += entry.size()) > limits.maxBytes) {
+                    if (error) *error = QStringLiteral("目录超过文档保存上限，请选择具体的文档子目录。"); return {};
+                }
+                if (!QStringList{"md", "markdown", "txt", "html", "htm"}.contains(entry.suffix().toLower())) continue;
+                QString parseError;
+                resources.append(localResources(entry.absoluteFilePath(), &parseError));
+                // Unreadable source documents remain in the copy; the normal
+                // importer reports them without losing the other valid files.
+            }
+        }
+        resources.removeDuplicates();
+        return resources;
+    }
+    QString html, plain;
+    if (!readDocument(file, &html, &plain, nullptr, error)) return {};
+    QTextDocument document;
+    document.setHtml(html);
+    QStringList files;
+    for (auto block = document.begin(); block.isValid(); block = block.next())
+        for (auto it = block.begin(); !it.atEnd(); ++it) {
+            const auto fragment = it.fragment();
+            if (!fragment.isValid() || !fragment.charFormat().isImageFormat()) continue;
+            const QUrl url(fragment.charFormat().toImageFormat().name());
+            if (url.isLocalFile()) files.append(url.toLocalFile());
+            else if (url.isRelative()) files.append(QDir(QFileInfo(file).absolutePath()).absoluteFilePath(url.toString()));
+        }
+    files.removeDuplicates();
+    return files;
 }
 
 bool DocumentImporter::linkRecentProjectDocs(const QString& workspaceRoot, int days, QString* report)

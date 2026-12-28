@@ -67,11 +67,8 @@ StickyNoteWindow::StickyNoteWindow(Database* db, qint64 noteId, QWidget* parent)
     auto* header = new WindowDragArea(this, false);
     header->setObjectName(QStringLiteral("stickyHeader"));
     header->setFixedHeight(48);
-    auto* brandIcon = new QLabel(header);
+    auto* brandIcon = new MoonLogo(header,26);
     brandIcon->setObjectName(QStringLiteral("stickyBrandIcon"));
-    brandIcon->setPixmap(NocturneBrand::appIcon().pixmap(24, 24));
-    brandIcon->setFixedSize(26, 26);
-    brandIcon->setAlignment(Qt::AlignCenter);
     auto* title = new QLabel(QStringLiteral("随手记"), header);
     title->setObjectName(QStringLiteral("stickyTitle"));
     saveHint_->setObjectName(QStringLiteral("saveHint"));
@@ -110,7 +107,7 @@ StickyNoteWindow::StickyNoteWindow(Database* db, qint64 noteId, QWidget* parent)
     heading->setSpacing(8);
     heading->addWidget(brandIcon);
     heading->addWidget(title);
-    heading->addStretch(1);
+    heading->addWidget(new OrbitStrip(header),1);
 
     heading->addWidget(pinButton_);
     heading->addWidget(settingsButton);
@@ -224,7 +221,7 @@ void StickyNoteWindow::summon()
         persistWindowSettings(true);
 }
 
-void StickyNoteWindow::flushSave()
+bool StickyNoteWindow::flushSave()
 {
     saveTimer_->stop();
 
@@ -233,13 +230,13 @@ void StickyNoteWindow::flushSave()
         dirty_ = false;
         saveHint_->setText(QStringLiteral("已自动保存"));
         saveHint_->setToolTip(QString());
-        return;
+        return true;
     }
 
     if (!db_) {
         saveHint_->setText(QStringLiteral("无法保存"));
         saveHint_->setToolTip(QStringLiteral("数据库尚未初始化"));
-        return;
+        return false;
     }
 
     QString error;
@@ -254,11 +251,12 @@ void StickyNoteWindow::flushSave()
             persistWindowSettings(true);
             emit noteSaved(savedId);
         }
-        return;
+        return true;
     }
 
     saveHint_->setText(QStringLiteral("保存失败"));
     saveHint_->setToolTip(error);
+    return false;
 }
 
 void StickyNoteWindow::reloadFromDatabase()

@@ -58,3 +58,18 @@ See [sherpa-onnx](https://github.com/k2-fsa/sherpa-onnx/releases/tag/v1.13.8),
 [the model documentation](https://k2-fsa.github.io/sherpa/onnx/pretrained_models/online-ctc/zipformer-ctc-models.html#sherpa-onnx-streaming-zipformer-small-ctc-zh-int8-2025-04-01-chinese).
 Windows audio capture and decoding use operating-system APIs; the operating
 system components themselves are not redistributed by Nocturne.
+
+Optional embedded frontend previews use Microsoft's WebView2 Runtime already
+installed on the computer. The package redistributes only WebView2Loader.dll
+from Microsoft.Web.WebView2 SDK 1.0.4258.31, under the original SDK license and
+notice included in `licenses/webview2-sdk/`. The SDK archive and binary hashes
+are pinned by `scripts/WebPreviewRuntime.cmake`; its vendor distribution is
+listed separately from the MSYS2 complete-source archives. The WebView2 browser
+Runtime itself is not bundled with Nocturne.
+
+The lightweight Windows MCP transport includes nlohmann/json 3.11.3 (MIT).
+Its single header and original license are pinned by SHA-256 in
+`scripts/McpRuntime.cmake`; the MIT notice is distributed under
+`licenses/nlohmann-json/LICENSE.MIT`. This parser is compiled into the small
+transport and adds no Qt, browser, Python, or JSON runtime dependency.
+Source: [nlohmann/json v3.11.3](https://github.com/nlohmann/json/tree/v3.11.3).

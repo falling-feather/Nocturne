@@ -1,15 +1,18 @@
 #include "NocturneStyle.h"
+#include "Appearance.h"
 
 #include <QAbstractButton>
 #include <QAbstractItemModel>
 #include <QAction>
 #include <QApplication>
 #include <QFontDatabase>
+#include <QIconEngine>
 #include <QKeyEvent>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
 #include <QPalette>
+#include <QPixmapCache>
 #include <QStyleOptionViewItem>
 #include <QTranslator>
 #include <initializer_list>
@@ -47,14 +50,17 @@ QString firstInstalledFamily(std::initializer_list<QString> candidates)
 
 const NocturneUi::Theme themes[] = {
     { "night", "夜航 · 墨蓝暖金",
-      "#0C141F", "#101924", "#131F2C", "#192532", "#15212E", "#2A3847",
-      "#DEE5EB", "#94A4B5", "#D8BD88", "#19232C", "#293849", "#223140", "#94BFA3", "#E5D5B7" },
+      "#0B1120", "#0E1525", "#111B2E", "#151F32", "#111B2C", "#263349",
+      "#E0E6F0", "#9EADC5", "#EDCB91", "#262031", "#2B3951", "#202F46", "#91C8B5", "#F5EDDE" },
     { "harbor", "雾港 · 青灰银月",
-      "#0C1C20", "#102226", "#132529", "#182C30", "#16292D", "#2C4447",
-      "#D9E8E5", "#97B1AE", "#A5C9BC", "#16312C", "#29443F", "#233B3B", "#9BC7B0", "#C5DFD5" },
+      "#0A191E", "#102329", "#13292F", "#1A3036", "#142A30", "#2B434B",
+      "#DEEBE8", "#9EB7B7", "#94D7C4", "#10302C", "#264943", "#233D41", "#9BC7B0", "#E0F5EC" },
     { "moonlight", "月白 · 清朗纸页",
-      "#172B3A", "#F1F4F7", "#E9EEF2", "#F4F6F8", "#EDF1F4", "#D6DFE6",
-      "#253846", "#637586", "#526F83", "#FFFFFF", "#D6E2EB", "#E1E8EE", "#48775D", "#283F50" }
+      "#E4EAF0", "#F0F3F6", "#F1F4F6", "#FCFBF8", "#F3F5F6", "#DBE2E7",
+      "#293A4B", "#607180", "#386586", "#FFFFFF", "#D7E4EF", "#E4EAF1", "#367765", "#182E41" },
+    { "starsea", "星海 · 深蓝星光",
+      "#080E24", "#0D1732", "#102043", "#14284A", "#102040", "#253F64",
+      "#E2ECFC", "#A5BBDC", "#83D9F7", "#081B34", "#204366", "#1B3457", "#92D9CB", "#EAF5FF" }
 };
 int currentTheme = 0;
 
@@ -140,17 +146,65 @@ void drawGlyph(QPainter& p, NocturneUi::Glyph glyph)
         path.moveTo(6, 9); path.lineTo(12, 15); path.lineTo(18, 9); p.drawPath(path); break;
     case G::ArrowLeft:
         path.moveTo(14, 5); path.lineTo(7, 12); path.lineTo(14, 19); p.drawPath(path); break;
+    case G::ArrowRight:
+        path.moveTo(9, 5); path.lineTo(16, 12); path.lineTo(9, 19); p.drawPath(path); break;
+    case G::Directory:
+        p.drawRoundedRect(QRectF(3,4,18,16),2,2); p.drawLine(9,4,9,20);
+        p.drawLine(5,8,7,8); p.drawLine(5,11,7,11); break;
+    case G::Outline:
+        p.drawLine(4,5,4,19);
+        for (int y : {5,12,19}) p.drawLine(y==12?12:9,y,20,y);
+        break;
+    case G::Format:
+        p.drawLine(5,4,19,4); p.drawLine(12,4,12,16); p.drawLine(9,16,15,16);
+        p.drawLine(5,4,5,7); p.drawLine(19,4,19,7); p.drawLine(4,20,20,20); break;
+    case G::AlignLeft: case G::AlignCenter: case G::AlignRight: {
+        const int x = glyph==G::AlignLeft ? 3 : glyph==G::AlignCenter ? 6 : 9;
+        for (int y : {5,15}) {
+            p.drawLine(3,y,21,y); p.drawLine(x,y+5,x+12,y+5);
+        }
+        break;
+    }
+    case G::ImageSize:
+        p.drawRoundedRect(QRectF(3,4,18,16),2,2); p.drawLine(8,15,16,9);
+        path.moveTo(12,9); path.lineTo(16,9); path.lineTo(16,13);
+        path.moveTo(8,11); path.lineTo(8,15); path.lineTo(12,15); p.drawPath(path); break;
+    case G::Math:
+        path.moveTo(19,7); path.lineTo(19,4); path.lineTo(5,4); path.lineTo(13,12);
+        path.lineTo(5,20); path.lineTo(19,20); path.lineTo(19,17); p.drawPath(path); break;
+    case G::Tag:
+        path.moveTo(3,4); path.lineTo(12,4); path.lineTo(21,13); path.lineTo(13,21);
+        path.lineTo(3,12); path.closeSubpath(); p.drawPath(path);
+        p.drawEllipse(QPointF(8,9),1.5,1.5); break;
+    case G::Filter:
+        p.drawLine(3, 6, 11, 6); p.drawLine(17, 6, 21, 6);
+        p.drawEllipse(QPointF(14, 6), 2.6, 2.6);
+        p.drawLine(3, 17, 6, 17); p.drawLine(12, 17, 21, 17);
+        p.drawEllipse(QPointF(9, 17), 2.6, 2.6); break;
+    case G::Refresh:
+        p.drawArc(QRectF(4,4,16,16), 45 * 16, 296 * 16);
+        path.moveTo(18, 3); path.lineTo(18, 8); path.lineTo(13, 8); p.drawPath(path); break;
+    case G::Constellation:
+        p.drawLine(6, 15, 11, 8); p.drawLine(14, 9, 17, 13);
+        p.drawLine(7, 17, 16, 16);
+        for (const auto& point : {QPointF(5, 17), QPointF(12, 6), QPointF(19, 15)})
+            p.drawEllipse(point, 2.3, 2.3);
+        break;
+    case G::Memory:
+        p.drawEllipse(QRectF(5,5,14,14));p.drawEllipse(QRectF(9,9,6,6));
+        path.moveTo(3,8);path.cubicTo(8,0,25,8,21,16);path.cubicTo(17,24,0,17,3,8);p.drawPath(path);break;
     }
 }
 }
 
 namespace NocturneUi {
 const Theme& theme() { return themes[currentTheme]; }
+QList<Theme> availableThemes() { QList<Theme> result;for(const auto& t:themes)result.append(t);return result; }
 
 void setTheme(const QString& id)
 {
     currentTheme = 0;
-    for (int i = 0; i < 3; ++i)
+    for (int i = 0; i < int(sizeof(themes)/sizeof(themes[0])); ++i)
         if (themes[i].id == id) currentTheme = i;
 }
 
@@ -170,30 +224,64 @@ QString sansFamily()
     return family;
 }
 
+// Defer rasterization until Qt asks for a real control size and screen
+// scale. A folder list can share one pixmap instead of 18 per entry.
+class GlyphEngine final : public QIconEngine
+{
+public:
+    GlyphEngine(Glyph glyph, QColor tone) : m_glyph(glyph), m_tone(tone) {}
+    QIconEngine* clone() const override { return new GlyphEngine(m_glyph, m_tone); }
+
+    void paint(QPainter* painter, const QRect& rect, QIcon::Mode mode, QIcon::State state) override
+    {
+        const qreal side = qMin(rect.width(), rect.height());
+        if (side <= 0) return;
+        painter->save();
+        painter->translate(rect.x() + (rect.width() - side) * 0.5, rect.y() + (rect.height() - side) * 0.5);
+        painter->scale(side / 24.0, side / 24.0);
+        painter->setRenderHint(QPainter::Antialiasing);
+        painter->setPen(QPen(ink(mode, state), 1.55, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
+        painter->setBrush(Qt::NoBrush);
+        drawGlyph(*painter, m_glyph);
+        painter->restore();
+    }
+
+    QPixmap pixmap(const QSize& size, QIcon::Mode mode, QIcon::State state) override
+    {
+        return scaledPixmap(size, mode, state, 1);
+    }
+
+    QPixmap scaledPixmap(const QSize& size, QIcon::Mode mode, QIcon::State state, qreal scale) override
+    {
+        const auto key = QStringLiteral("nocturne/%1/%2/%3/%4/%5")
+            .arg(int(m_glyph)).arg(ink(mode, state).rgba()).arg(size.width()).arg(size.height()).arg(scale);
+        QPixmap image;
+        if (QPixmapCache::find(key, &image)) return image;
+        image = QPixmap(size * scale);
+        image.setDevicePixelRatio(scale);
+        image.fill(Qt::transparent);
+        QPainter painter(&image);
+        paint(&painter, QRect(QPoint(), size), mode, state);
+        painter.end();
+        QPixmapCache::insert(key, image);
+        return image;
+    }
+
+private:
+    QColor ink(QIcon::Mode mode, QIcon::State state) const
+    {
+        QColor color = m_tone.isValid() ? m_tone : state == QIcon::On ? theme().accent
+            : mode == QIcon::Active ? theme().text : theme().muted;
+        if (mode == QIcon::Disabled) color.setAlpha(95);
+        return color;
+    }
+    Glyph m_glyph;
+    QColor m_tone;
+};
+
 QIcon icon(Glyph glyph, const QColor& color)
 {
-    QIcon result;
-    for (auto mode : {QIcon::Normal, QIcon::Active, QIcon::Disabled}) {
-        for (auto state : {QIcon::Off, QIcon::On}) {
-            QColor ink = color.isValid() ? color
-                : (state == QIcon::On ? theme().accent
-                   : (mode == QIcon::Active ? theme().text : theme().muted));
-            if (mode == QIcon::Disabled) ink.setAlpha(95);
-            for (int scale : {1, 2, 3}) {
-                QPixmap pixmap(24 * scale, 24 * scale);
-                pixmap.setDevicePixelRatio(scale);
-                pixmap.fill(Qt::transparent);
-                QPainter painter(&pixmap);
-                painter.setRenderHint(QPainter::Antialiasing);
-                painter.setPen(QPen(ink, 1.55, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin));
-                painter.setBrush(Qt::NoBrush);
-                drawGlyph(painter, glyph);
-                painter.end();
-                result.addPixmap(pixmap, mode, state);
-            }
-        }
-    }
-    return result;
+    return QIcon(new GlyphEngine(glyph, color));
 }
 
 void setGlyph(QObject* object, Glyph glyph)
@@ -201,11 +289,12 @@ void setGlyph(QObject* object, Glyph glyph)
     object->setProperty("glyph", static_cast<int>(glyph));
     const QColor color = object->property("iconTone").toString() == QStringLiteral("primary")
         ? theme().accentText
-        : (object->property("iconTone").toString() == QStringLiteral("rail")
-            ? QColor("#B0C0CC") : QColor());
+        : QColor();
     if (auto* button = qobject_cast<QAbstractButton*>(object)) {
         button->setIcon(icon(glyph, color));
-        button->setIconSize(QSize(20, 20));
+        const int size = object->property("iconTone").toString() == "rail" ? 22 :
+            glyph == Glyph::Tag || glyph == Glyph::ArrowLeft || glyph == Glyph::ArrowRight ? 16 : 19;
+        button->setIconSize(QSize(size, size));
     } else if (auto* action = qobject_cast<QAction*>(object)) {
         action->setIcon(icon(glyph, color));
     }
@@ -250,22 +339,50 @@ QString styleSheet()
         QFrame#appTitleBar { background: @title; border-bottom: 1px solid @border; }
         QFrame#toolRail, QWidget#logoCell { background: @rail; border: 0; }
         QFrame#navigation { background: @sidebar; border-right: 1px solid @border; }
+        QFrame#styleNavigation { background: @sidebar; border-right: 1px solid @border; }
+        QFrame#styleLibraryBody { background: @paper; }
+        QFrame#styleWorkspaceHeader { background: @paper; border-bottom: 1px solid @border; }
+        QLabel#styleWorkspaceHeading { font-size: 15px; }
+        QLabel#styleStageBadge { color: @accent; background: @selected;
+            border-radius: 5px; padding: 5px 9px; font-size: 11px; }
+        QLabel#stylePreviewStatus, QLabel#styleLibraryMessage, QLabel#styleAssetDetails,
+        QLabel#styleProjectStatus { color: @muted; font-size: 12px; }
+        QLabel#styleLibraryEmpty, QLabel#stylePreviewPlaceholder { color: @muted; font-size: 16px; }
+        QListWidget#styleProjects { background: transparent; border: 0; outline: none; }
+        QListWidget#styleProjects::item { border: 0; border-radius: 6px; padding: 5px 10px; }
+        QListWidget#styleProjects::item:selected { background: @selected; color: @text; }
+        QListWidget#styleProjects::item:hover { background: @hover; }
+        QTabWidget#styleTabs::pane { border: 0; }
+        QTabWidget#styleTabs QTabBar::tab { background: @panel; color: @muted;
+            padding: 11px 20px; border-bottom: 2px solid transparent; }
+        QTabWidget#styleTabs QTabBar::tab:selected { color: @accent; border-bottom-color: @accent; }
         QFrame#todoPane { background: @panel; border-left: 1px solid @border; }
-        QFrame#editorPane, QWidget#writingColumn { background: @paper; }
-        QFrame#documentHeader, QFrame#formatBar { background: @paper; border: 0;
-            border-bottom: 1px solid @border; }
-        QFrame#editorFooter { background: @paper; border: 0; border-top: 1px solid @border; }
+        QFrame#editorPane { background: @paper; }
+        QWidget#writingColumn, QFrame#editorFooter { background: transparent; border: 0; }
+        QFrame#documentHeader { background: transparent; border: 0; border-bottom: 1px solid @border; }
+        QFrame#formatBar { @toolbar }
+        QFrame#formatBar QToolButton { padding: 0; border-radius: 6px; color: @text; }
+        QFrame#formatBar QToolButton:checked { background: @selected; color: @accent; }
+        QToolButton#boldButton { font: bold 15px "Segoe UI"; }
+        QToolButton#italicButton { font: italic 17px "Georgia"; }
+        QToolButton#underlineButton { font: 15px "Segoe UI"; text-decoration: underline; }
+        QToolButton#formulaButton { font: 16px "Cambria Math"; }
+        QToolButton#appearanceButton { padding: 4px 8px; color: @text; }
+        QToolButton#appearanceButton:hover { background: @selected; color: @accent; }
         QLabel { background: transparent; border: 0; }
-        QLabel#titleBrandName { color: @heading; font-family: "@serif"; font-size: 24px; }
+        QLabel#titleBrandName { color: @heading; font-family: "@serif"; font-size: 22px; font-weight: 600; }
         QLabel#titleBrandEnglish { color: @muted; font-family: "Segoe UI";
-            font-size: 9px; letter-spacing: 3px; }
-        QLabel#primaryHint { color: @accentText; font-family: "Segoe UI"; font-size: 10px; }
-        QLabel#libraryCount { color: @muted; font-size: 12px; }
-        QLabel#sectionCaption, QLabel#panelTitle { font-size: 21px; font-weight: 600; }
-        QLabel#brandMotto { color: @muted; font-family: "@serif"; font-size: 12px; }
+            font-size: 10px; letter-spacing: 2px; }
+        QLabel#searchHint { color: @muted; font-family: "Segoe UI"; font-size: 11px; }
+        QLabel#storageLocation, QLabel#spaceHint { color: @muted; font-size: 12px; }
+        QLabel#storageOperationStatus { color: @accent; font-size: 12px; }
+        QLabel#libraryCount { color: @muted; background: @hover; font: 12px "Segoe UI";
+            padding: 2px 7px; border-radius: 8px; }
+        QLabel#sectionCaption, QLabel#panelTitle { font-size: 19px; color: @heading; font-weight: 600; }
+        QToolButton#footerFocusButton { font-size: 12px; padding: 1px 5px; }
         QLabel#mutedLabel, QLabel#noteCount, QLabel#noteMeta, QLabel#wordCount,
         QLabel#todoSummary, QLabel#emptyHint { color: @muted; font-size: 12px; }
-        QLabel#saveState, QLabel#saveHint { color: @success; font-size: 11px; }
+        QLabel#saveState, QLabel#saveHint { color: @success; font-size: 12px; }
         QLabel#emptyHeading { color: @heading; font-size: 24px; font-family: "@serif"; }
         QFrame#separator, QFrame#toolSeparator { background: @border; border: 0; }
         QLineEdit, QKeySequenceEdit { background: @panel; color: @text;
@@ -273,8 +390,12 @@ QString styleSheet()
         QLineEdit:focus, QKeySequenceEdit:focus { border-color: @accent; }
         QLineEdit:disabled { color: @muted; background: @sidebar; }
         QLineEdit#titleEdit { background: transparent; color: @heading; border: 0;
-            padding: 0; font-family: "@serif"; font-size: 32px; font-weight: 400; }
-        QLineEdit#searchEdit { background: @sidebar; padding: 7px 8px; }
+            padding: 0; font-family: "@display"; font-size: @typeSize; font-weight: 600; }
+        QLineEdit#searchEdit, QLineEdit#todoInput { background: @hover; padding: 6px 7px;
+            border-radius: 8px; font-size: 13px; }
+        QLineEdit#searchEdit:focus, QLineEdit#todoInput:focus { background: @paper; border-color: @accent; }
+        QPlainTextEdit, QTableView { background: @paper; border: 1px solid @border; gridline-color: @border; }
+        QPlainTextEdit#sourceEditor { border: 0; font-family: "Consolas"; font-size: 12pt; }
         QTextEdit { background: @paper; color: @text; border: 0; font-size: 12pt; }
         QTextEdit#noteEditor { padding: 0; }
         QPushButton { background: @selected; color: @text; border: 1px solid @border;
@@ -283,20 +404,36 @@ QString styleSheet()
         QPushButton:pressed { border-color: @accent; }
         QPushButton:focus, QToolButton:focus { border: 1px solid @accent; }
         QPushButton:disabled { color: @muted; background: @sidebar; }
-        QPushButton#primaryButton, QPushButton#roundButton {
+        QPushButton#primaryButton, QPushButton#roundButton, QPushButton#emptyCreateButton {
             color: @accentText; background: @accent; border: 1px solid @accent; font-weight: 600; }
-        QPushButton#primaryButton { text-align: left; padding-left: 16px; font-size: 13px; }
-        QPushButton#primaryButton:hover, QPushButton#roundButton:hover { background: @heading; }
+        QPushButton#primaryButton { padding: 3px 8px; font-size: 13px; }
+        QPushButton#primaryButton:hover, QPushButton#roundButton:hover, QPushButton#emptyCreateButton:hover {
+            background: @highlight; border-color: @highlight; }
+        QPushButton#roundButton { padding: 0; border-radius: 9px; }
         QPushButton#quietButton { border: 0; background: transparent; color: @muted; text-align: left; }
         QPushButton#quietButton:hover { color: @accent; background: @hover; }
+        QPushButton#webLibrarySidebarButton, QToolButton#starMapButton {
+            background: transparent; color: @muted; border: 1px solid transparent;
+            padding: 4px; font-size: 12px; }
+        QPushButton#webLibrarySidebarButton:hover, QToolButton#starMapButton:hover { background: @hover; color: @text; }
+        QToolButton#starMapButton:checked { background: @selected; color: @accent; }
+        QToolButton[noteView="true"] { font-size: 13px; border: 0; border-radius: 0;
+            min-height: 22px; border-bottom: 2px solid transparent; }
+        QToolButton[noteView="true"]:checked { color: @accent; background: transparent; border-bottom: 2px solid @accent; }
+        QToolButton#catalogFilterToggle { font-size: 12px; min-height: 20px; }
+        QToolButton#itemMetadataButton, QToolButton#footerFocusButton { color: @muted; }
+        QFrame#documentHeader QToolButton { padding: 4px 5px; border-radius: 7px; }
+        QFrame#documentHeader QToolButton:checked { color: @accent; }
+        QToolButton#itemMetadataButton { font-size: 12px; padding: 2px 6px; }
+        QToolButton#itemMetadataButton:hover { color: @accent; background: @hover; }
         QToolButton { background: transparent; color: @muted; border: 1px solid transparent;
             border-radius: 5px; padding: 3px; font-size: 13px; }
         QToolButton:hover { background: @hover; color: @text; }
         QToolButton:checked { background: @selected; color: @accent; }
         QToolButton[railButton="true"], QPushButton#secondaryButton {
             background: transparent; border: 1px solid transparent; border-radius: 7px; padding: 0; }
-        QToolButton[railButton="true"]:hover, QPushButton#secondaryButton:hover { background: #233542; }
-        QToolButton[railButton="true"]:checked { background: #233542; border-color: @accent; }
+        QToolButton[railButton="true"]:hover, QPushButton#secondaryButton:hover { background: @hover; }
+        QToolButton[railButton="true"]:checked { background: @selected; border-color: transparent; }
         QToolButton::menu-indicator, QPushButton::menu-indicator { image: none; width: 0; height: 0; }
         QToolButton#windowCloseButton:hover, QToolButton#stickyCloseButton:hover {
             background: #A64B52; color: #FFFFFF; }
@@ -306,6 +443,8 @@ QString styleSheet()
         QComboBox:hover { background: @hover; }
         QComboBox:focus { border-color: @accent; }
         QComboBox::drop-down { border: 0; width: 22px; }
+        QComboBox#fontSizeCombo { min-height: 20px; padding: 2px 5px; }
+        QComboBox#noteFolderCombo, QComboBox#folderFilter { color: @text; font-size: 13px; }
         QComboBox#fontSizeCombo QLineEdit { padding: 0; border: 0;
             background: transparent; font-family: "Segoe UI"; font-size: 12px; }
         QToolButton#colorButton { border-bottom: 2px solid @accent; border-radius: 0; }
@@ -316,7 +455,7 @@ QString styleSheet()
         QListWidget { background: transparent; color: @text; border: 0; outline: none; }
         QListWidget#noteList::item, QListWidget#todoList::item { padding: 0; border: 0; background: transparent; }
         QMenuBar { background: transparent; color: @muted; padding: 0; spacing: 3px; font-size: 12px; }
-        QMenuBar::item { background: transparent; color: @muted; padding: 7px 12px; border-radius: 4px; }
+        QMenuBar::item { background: transparent; color: @muted; padding: 7px 10px; border-radius: 5px; }
         QMenuBar::item:selected, QMenuBar::item:pressed { background: @hover; color: @text; }
         QMenu { background: @panel; color: @text; border: 1px solid @border; padding: 6px; }
         QMenu::item { padding: 9px 32px 9px 14px; background: transparent; color: @text; border-radius: 4px; }
@@ -328,7 +467,13 @@ QString styleSheet()
         QDialog[nocturneDialog="true"] { border: 1px solid @border; }
         QFrame#dialogHeader { background: @title; border-bottom: 1px solid @border; }
         QWidget#dialogBody { background: @panel; }
-        QLabel#dialogCaption { color: @muted; font-size: 12px; }
+        QLabel#dialogCaption { color: @heading; font-size: 14px; font-weight: 600; }
+        QWidget#designContents, QScrollArea#designScroll { background: @panel; border: 0; }
+        QLabel#designHeading { color: @heading; font-size: 15px; font-weight: 600; }
+        QLabel#designValue { color: @accent; font: 13px "Segoe UI"; }
+        QPushButton#resetDesign { background: transparent; color: @muted; border: 1px solid transparent; }
+        QPushButton#resetDesign:hover { background: @hover; color: @text; }
+        QPushButton#saveDesign:hover { background: @highlight; }
         QLabel#dialogHeading { color: @heading; font-family: "@serif"; font-size: 25px; }
         QLabel#dialogMessage { color: @muted; font-size: 13px; }
         QPushButton[primaryAction="true"], QPushButton#hotkeyApplyButton,
@@ -339,9 +484,6 @@ QString styleSheet()
             selection-background-color: @selected; selection-color: @text; }
         QListWidget#noteList, QListWidget#todoList { background: transparent; border: 0; }
         QTreeWidget#noteList { background: transparent; border: 0; outline: none; }
-        QTreeWidget#noteList::item { border: 0; border-radius: 0; padding: 4px 2px; color: @text; }
-        QTreeWidget#noteList::item:selected { background: @selected; color: @text; }
-        QTreeWidget#noteList::item:hover { background: @hover; }
         QHeaderView::section { background: @panel; color: @muted; border: 0;
             border-bottom: 1px solid @border; padding: 6px; }
         QLabel#collectHeading, QLabel#hotkeyHeading { color: @heading; font-family: "@serif"; }
@@ -375,10 +517,24 @@ QString styleSheet()
         QSlider::sub-page:horizontal { background: @accent; }
         QSlider::handle:horizontal { width: 14px; margin: -5px 0;
             border-radius: 7px; background: @accent; }
+        QTabWidget::pane { border: 1px solid @border; border-radius: 9px; }
+        QTabBar::tab { background: @panel; color: @muted; padding: 10px 18px; border-bottom: 2px solid transparent; }
+        QTabBar::tab:selected { color: @accent; border-bottom-color: @accent; }
+        QWidget#memoryPage { background: @panel; }
+        QComboBox#memoryLibraryChooser, QComboBox#memoryProjectEvidence, QComboBox#memoryGuideChooser { background: @paper; border: 1px solid @border; border-radius: 7px; }
+        QPlainTextEdit#memoryGuidePreview, QPlainTextEdit#memoryProposalDiff { background: @paper; border: 1px solid @border; border-radius: 7px; padding: 12px; }
+        QTreeWidget#memoryProjects { background: @sidebar; border-radius: 8px; }
+        QLabel#memoryStatus { color: @muted; padding: 6px 0; }
     )");
     const auto& t = theme();
     const QList<QPair<QString, QString>> tokens = {
         {"@sans", sansFamily()}, {"@serif", serifFamily()},
+        {"@display", profile().serif ? serifFamily() : sansFamily()},
+        {"@typeSize", profile().compact ? "27px" : profile().id == "reading" ? "36px" : "34px"},
+        {"@toolbar", profile().id == "desk"
+            ? "background: @paper; border: 0; border-bottom: 1px solid @border;"
+            : "background: @sidebar; border: 1px solid @border; border-radius: 12px;"},
+        {"@highlight", t.accent.lighter(112).name()},
         {"@accentText", t.accentText.name()}, {"@selected", t.selected.name()},
         {"@heading", t.heading.name()}, {"@success", t.success.name()},
         {"@sidebar", t.sidebar.name()}, {"@border", t.border.name()},
@@ -404,68 +560,49 @@ void NocturneComboBox::paintEvent(QPaintEvent* event)
     p.drawPath(arrow);
 }
 
+MoonLogo::MoonLogo(QWidget* parent, int size) : QWidget(parent)
+{
+    setFixedSize(size, size);
+}
+void MoonLogo::paintEvent(QPaintEvent*)
+{
+    QPainter painter(this);
+    NocturneUi::paintMoonMark(painter, rect(), NocturneUi::theme().accent);
+}
+void OrbitStrip::paintEvent(QPaintEvent*)
+{
+    QPainter painter(this);
+    const int w = qMin(width(), 440);
+    if (w >= 80)
+        NocturneUi::paintOrbits(painter, QRect(width()-w,0,w,height()), NocturneUi::theme().accent,
+                                NocturneUi::profile().landscape);
+}
+
 NocturneBackdrop::NocturneBackdrop(QWidget* parent) : QWidget(parent) {}
 void NocturneBackdrop::paintEvent(QPaintEvent*) {
     QPainter p(this); p.fillRect(rect(), NocturneUi::theme().paper);
 }
-NocturneGlassPanel::NocturneGlassPanel(bool decorativeRipples, QWidget* parent)
-    : QFrame(parent), m_decorativeRipples(decorativeRipples) {}
+NocturneGlassPanel::NocturneGlassPanel(bool onRight, QWidget* parent)
+    : QFrame(parent), m_onRight(onRight) {}
+void NocturneGlassPanel::setLandscapeHeight(int height)
+{
+    m_landscapeHeight = height;
+    update();
+}
 void NocturneGlassPanel::paintEvent(QPaintEvent*) {
     QPainter p(this);
-    p.fillRect(rect(), m_decorativeRipples ? NocturneUi::theme().panel : NocturneUi::theme().sidebar);
+    p.fillRect(rect(), m_onRight ? NocturneUi::theme().panel : NocturneUi::theme().sidebar);
+    if (m_landscapeHeight > 0)
+        NocturneUi::paintHorizon(p,QRect(0,height()-m_landscapeHeight,width()-1,m_landscapeHeight),
+                                 NocturneUi::theme().sidebar,NocturneUi::profile().landscape);
     p.setPen(NocturneUi::theme().border);
-    const int x = m_decorativeRipples ? 0 : width() - 1;
+    const int x = m_onRight ? 0 : width() - 1;
     p.drawLine(x, 0, x, height());
 }
 NocturnePaperPanel::NocturnePaperPanel(QWidget* parent) : QFrame(parent) {}
 void NocturnePaperPanel::paintEvent(QPaintEvent*) {
     QPainter p(this); p.fillRect(rect(), NocturneUi::theme().paper);
 }
-
-NocturneNoteDelegate::NocturneNoteDelegate(QObject* parent) : QStyledItemDelegate(parent) {}
-void NocturneNoteDelegate::paint(QPainter* p, const QStyleOptionViewItem& option,
-                                 const QModelIndex& index) const
-{
-    using namespace NocturneUi;
-    p->save();
-    p->setRenderHint(QPainter::Antialiasing);
-    const bool selected = option.state.testFlag(QStyle::State_Selected);
-    const QRectF row = QRectF(option.rect).adjusted(0, 2, -2, -2);
-    if (selected || option.state.testFlag(QStyle::State_MouseOver)) {
-        p->setPen(Qt::NoPen);
-        p->setBrush(selected ? theme().selected : theme().hover);
-        p->drawRoundedRect(row, 5, 5);
-    }
-    if (selected) {
-        p->setPen(Qt::NoPen); p->setBrush(theme().accent);
-        p->drawRoundedRect(QRectF(row.left(), row.top() + 5, 3, row.height() - 10), 1.5, 1.5);
-    }
-    const qreal left = row.left() + 15;
-    const qreal width = row.width() - 30;
-    auto text = [&](const QString& value, int size, int y, int height, const QColor& color, bool bold = false) {
-        QFont f(sansFamily()); f.setPixelSize(size); f.setWeight(bold ? QFont::DemiBold : QFont::Normal);
-        p->setFont(f); p->setPen(color);
-        p->drawText(QRectF(left, row.top() + y, width, height), Qt::AlignLeft | Qt::AlignVCenter,
-                    p->fontMetrics().elidedText(value, Qt::ElideRight, qMax(1, qRound(width))));
-    };
-    text(index.data(NoteTitleRole).toString(), 14, 10, 24, theme().text, selected);
-    QString excerpt = index.data(NoteExcerptRole).toString().simplified();
-    text(excerpt.isEmpty() ? QStringLiteral("还没有正文，写下第一句…") : excerpt,
-         12, 38, 22, theme().muted);
-    const bool sticky = index.data(NoteKindRole).toString() == QStringLiteral("sticky");
-    QString group = sticky ? QStringLiteral("桌面便签") : index.data(NoteGroupRole).toString();
-    QFont meta(sansFamily()); meta.setPixelSize(10); p->setFont(meta); p->setPen(theme().muted);
-    p->drawText(QRectF(left, row.top() + 70, width * 0.45, 18), Qt::AlignVCenter,
-                p->fontMetrics().elidedText(group, Qt::ElideRight, qRound(width * 0.45)));
-    p->drawText(QRectF(left + width * 0.45, row.top() + 70, width * 0.55, 18),
-                Qt::AlignVCenter | Qt::AlignRight, index.data(NoteTimeRole).toString());
-    if (option.state.testFlag(QStyle::State_HasFocus)) {
-        p->setBrush(Qt::NoBrush); p->setPen(QPen(theme().accent, 1, Qt::DotLine));
-        p->drawRoundedRect(row.adjusted(1, 1, -1, -1), 5, 5);
-    }
-    p->restore();
-}
-QSize NocturneNoteDelegate::sizeHint(const QStyleOptionViewItem&, const QModelIndex&) const { return {0, 104}; }
 
 NocturneTodoDelegate::NocturneTodoDelegate(QObject* parent) : QStyledItemDelegate(parent) {}
 void NocturneTodoDelegate::paint(QPainter* p, const QStyleOptionViewItem& option,
@@ -475,7 +612,11 @@ void NocturneTodoDelegate::paint(QPainter* p, const QStyleOptionViewItem& option
     p->save(); p->setRenderHint(QPainter::Antialiasing);
     const bool done = index.data(Qt::CheckStateRole).toInt() == Qt::Checked;
     const QRectF row = QRectF(option.rect).adjusted(0, 1, -1, -1);
-    if (option.state.testFlag(QStyle::State_MouseOver)) p->fillRect(row, theme().hover);
+    if (option.state.testFlag(QStyle::State_MouseOver)) {
+        p->setPen(Qt::NoPen);
+        p->setBrush(theme().hover);
+        p->drawRoundedRect(row,7,7);
+    }
     const QPointF center(row.left() + 12, row.center().y());
     p->setPen(QPen(done ? theme().accent : theme().muted, 1.3));
     p->setBrush(done ? QBrush(theme().accent) : Qt::NoBrush);
@@ -485,18 +626,30 @@ void NocturneTodoDelegate::paint(QPainter* p, const QStyleOptionViewItem& option
         QPainterPath check; check.moveTo(center + QPointF(-4, 0));
         check.lineTo(center + QPointF(-1, 3)); check.lineTo(center + QPointF(4, -3)); p->drawPath(check);
     }
-    QFont f(sansFamily()); f.setPixelSize(13); f.setStrikeOut(done);
+    QFont f(sansFamily()); f.setPixelSize(profile().compact ? 13 : 14); f.setStrikeOut(done);
     p->setFont(f); p->setPen(done ? theme().muted : theme().text);
-    const QRectF textRect = row.adjusted(32, 4, -5, -4);
+    const QString source = index.data(Qt::UserRole + 3).toString();
+    const QRectF textRect = row.adjusted(32, 4, -5, source.isEmpty() ? -4 : -21);
     p->drawText(textRect, Qt::AlignLeft | Qt::AlignVCenter,
                 p->fontMetrics().elidedText(index.data().toString().simplified(), Qt::ElideRight, qMax(1, qRound(textRect.width()))));
+    if (!source.isEmpty()) {
+        f.setStrikeOut(false); f.setPixelSize(11);
+        p->setFont(f); p->setPen(theme().muted);
+        const auto sourceRect = QRectF(textRect.left(),textRect.bottom(),textRect.width(),17);
+        p->drawText(sourceRect,Qt::AlignLeft | Qt::AlignVCenter,
+                    p->fontMetrics().elidedText(source,Qt::ElideRight,qRound(sourceRect.width())));
+    }
     if (option.state.testFlag(QStyle::State_HasFocus)) {
         p->setPen(QPen(theme().accent, 1, Qt::DotLine)); p->setBrush(Qt::NoBrush);
         p->drawRoundedRect(row, 4, 4);
     }
     p->restore();
 }
-QSize NocturneTodoDelegate::sizeHint(const QStyleOptionViewItem&, const QModelIndex&) const { return {0, 48}; }
+QSize NocturneTodoDelegate::sizeHint(const QStyleOptionViewItem&, const QModelIndex& index) const
+{
+    const bool linked = !index.data(Qt::UserRole + 3).toString().isEmpty();
+    return {0, (NocturneUi::profile().compact ? 35 : 45) + (linked ? 15 : 0)};
+}
 
 bool NocturneTodoDelegate::editorEvent(QEvent* event, QAbstractItemModel* model,
                                        const QStyleOptionViewItem& option, const QModelIndex& index)
