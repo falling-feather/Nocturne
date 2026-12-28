@@ -4,7 +4,13 @@
 
 在“文件 → 存储空间”查看本机用量。可单独压缩备份、选压旧 PNG 附件或整理数据库，保留回收站与航迹。新备份会在支持透明压缩的磁盘上自动尝试压缩。详见[操作与边界](doc/01-开发者文档.md#02-轻量笔记与空间管理dev-045)。轻量化与新版外观已于 2026-12-28 [同步本机桌面](doc/03-开发历史.md#228-轻量笔记与外观本机同步dev-045dev-046)，公开下载包保持原状。
 
-**自定义外观**　点击右上角“外观”或按 `Ctrl+,`。选择[夜航](doc/image/Nocturne-voyage.png)、[静读](doc/image/Nocturne-reading.png)或[工作台](doc/image/Nocturne-desk.png)，再搭配四种配色。调整书写区宽度、目录、工具栏和月光浓度时可即时预览。每套布局单独记住设置。切换布局保留当前笔记、选区和撤销记录。
+**开发工作区 · 观测舱界面**　窗口成为一片连续的夜空，星空与月相按当前时间在本机算出。`Ctrl+Shift+H` 打开[今夜](doc/image/Nocturne-home.png)，查看星盘、最近笔记和待办。`Ctrl+P` 打开[航令](doc/image/Nocturne-palette.png)，查找笔记或执行命令。新增赤灯配色，并可用 JSON 文件自定义配色。此更新尚未同步日常桌面，也不在公开下载包中，详见[界面说明](doc/01-开发者文档.md#83-观测舱界面dev-047开发工作区)。
+
+![今夜主页](doc/image/Nocturne-home.png)
+
+![新界面的夜航布局](doc/image/Nocturne-observatory-voyage.png)
+
+**自定义外观**　点击右上角“外观”或按 `Ctrl+,`。选择[夜航](doc/image/Nocturne-voyage.png)、[静读](doc/image/Nocturne-reading.png)或[工作台](doc/image/Nocturne-desk.png)，再搭配五种内置配色。调整书写区宽度、目录、工具栏和月光浓度时可即时预览。每套布局单独记住设置。切换布局保留当前笔记、选区和撤销记录。
 
 ![夜航外观设置](doc/image/Nocturne-appearance.png)
 
@@ -135,6 +141,8 @@ AI 文档总库分为**项目／资料架／知识库**：分别管理自有项�
 | --- | --- |
 | 新建笔记 | Ctrl+N |
 | 搜索 | Ctrl+K |
+| 航令：查找笔记与命令（开发工作区） | Ctrl+P |
+| 今夜主页（开发工作区） | Ctrl+Shift+H |
 | 专注 | F11 / Esc |
 | 全局新建便签 | Ctrl+Alt+N，可在设置中修改 |
 | 收舟入册 | Ctrl+Shift+B |
