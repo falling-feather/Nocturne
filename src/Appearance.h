@@ -3,10 +3,6 @@
 #include <QString>
 #include <QStringList>
 
-class QColor;
-class QPainter;
-class QRect;
-
 // Presentation state only. Values never flow into saved HTML or source files.
 namespace NocturneUi {
 struct LayoutProfile {
@@ -28,8 +24,4 @@ LayoutProfile readLayout(QString id = {});
 void writeLayout(const LayoutProfile& profile);
 const LayoutProfile& profile();
 void setProfile(const LayoutProfile& layout);
-
-void paintHorizon(QPainter& painter, const QRect& area, const QColor& sky, int intensity);
-void paintOrbits(QPainter& painter, const QRect& area, const QColor& color, int intensity);
-void paintMoonMark(QPainter& painter, const QRect& area, const QColor& color);
 }

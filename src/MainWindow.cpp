@@ -22,8 +22,12 @@
 #include "DocumentImporter.h"
 #include "NocturneStyle.h"
 #include "Appearance.h"
+#include "DepthRuler.h"
+#include "HomeView.h"
+#include "SkyPaint.h"
 #include <QScopedValueRollback>
 #include <QPainter>
+#include <QPixmapCache>
 #include "NocturneDialogs.h"
 #include "StickyNoteWindow.h"
 #include "WindowChrome.h"
@@ -109,27 +113,122 @@ constexpr int kMaxStoredImageSide = 1800;
 constexpr int kNoteCacheMaxKiB = 24 * 1024;
 
 // Keep the divider out of the text document and the clipboard.
+// It carries the moon of the night the note was created.
 class PageRule final : public QWidget {
 public:
     using QWidget::QWidget;
+    void setNight(const QDateTime& created)
+    {
+        m_created = created.isValid();
+        if (m_created) {
+            const auto moon = Sky::moon(created);
+            m_elongation = moon.elongation;
+            setToolTip(QStringLiteral("创建那天的月亮：%1，被照亮 %2%").arg(Sky::phaseName(moon.elongation))
+                           .arg(qRound(moon.illumination * 100)));
+        } else setToolTip({});
+        update();
+    }
     void paintEvent(QPaintEvent*) override
     {
         using namespace NocturneUi;
-        QPainter painter(this);
-        const int y = height()/2;
+        if (profile().compact) return;
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        const auto& t = theme();
+        const qreal y = height() / 2. + .5;
+        const bool south = Sky::observer().latitude < 0;
+        auto scale = [&](qreal from, qreal to, qreal direction) {
+            // A chart scale: long mark every fifth step, fading outwards.
+            const int count = int(std::abs(to - from) / 9);
+            for (int i = 0; i <= count; ++i) {
+                QColor ink = t.muted;
+                ink.setAlphaF(float(.75 * (1 - double(i) / (count + 1))));
+                p.fillRect(QRectF(from + direction * i * 9, y - (i % 5 ? 1.5 : 3.5), 1, i % 5 ? 3 : 7), ink);
+            }
+        };
         if (profile().id == "reading") {
-            const int x = width()/2;
-            painter.setPen(theme().border);
-            painter.drawLine(x-69,y,x-12,y);
-            painter.drawLine(x+12,y,x+69,y);
-            painter.setRenderHint(QPainter::Antialiasing);
-            painter.setPen(Qt::NoPen);
-            painter.setBrush(theme().accent);
-            painter.drawPolygon(QPolygon({{x,y-5},{x+3,y},{x,y+5},{x-3,y}}));
-        } else if (!profile().compact) {
-            painter.fillRect(0,y,width(),1,theme().border);
-            painter.fillRect(0,y,32,1,theme().accent);
+            const qreal x = width() / 2.;
+            scale(x + 17, x + 17 + 81, 1);
+            scale(x - 18, x - 18 - 81, -1);
+            if (m_created) paintMoon(p, {x, y}, 6.5, m_elongation, south);
+        } else {
+            const qreal from = m_created ? 21 : 0;
+            if (m_created) paintMoon(p, {7, y}, 6, m_elongation, south);
+            scale(from, width() - 2, 1);
         }
+    }
+private:
+    double m_elongation = 0;
+    bool m_created = false;
+};
+
+class TonightMoon final : public QWidget {
+public:
+    explicit TonightMoon(QWidget* parent) : QWidget(parent) { setFixedSize(116, 116); }
+    void paintEvent(QPaintEvent*) override
+    {
+        QPainter p(this);
+        const auto place = Sky::observer();
+        const auto moon = Sky::moon(Sky::night(QDateTime::currentDateTime(), place).moment);
+        NocturneUi::paintMoon(p, QRectF(rect()).center(), 46, moon.elongation, place.latitude < 0);
+    }
+};
+
+// The brand mark opens tonight's page. Its lamp turns warm while you are there.
+class HomeButton final : public QToolButton {
+public:
+    using QToolButton::QToolButton;
+    void paintEvent(QPaintEvent*) override
+    {
+        const auto& t = NocturneUi::theme();
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        if (underMouse() || hasFocus()) {
+            p.setPen(hasFocus() ? QPen(t.accent) : QPen(Qt::NoPen));
+            p.setBrush(t.hover);
+            p.drawRoundedRect(QRectF(rect()).adjusted(.5, .5, -.5, -.5), 10, 10);
+        }
+        NocturneUi::paintMoonMark(p, QRect((width() - 30) / 2, (height() - 30) / 2, 30, 30), isChecked() ? t.accent : t.primary);
+    }
+};
+
+class CommandField final : public QToolButton {
+public:
+    explicit CommandField(QWidget* parent) : QToolButton(parent)
+    {
+        setSizePolicy(QSizePolicy::Expanding, QSizePolicy::Fixed);
+        setMinimumWidth(40);
+        setMaximumWidth(360);
+        setFixedHeight(30);
+    }
+    QSize sizeHint() const override { return {360, 30}; }
+    QSize minimumSizeHint() const override { return {40, 30}; }
+    void paintEvent(QPaintEvent*) override
+    {
+        using namespace NocturneUi;
+        const auto& t = theme();
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        p.setPen(QPen(hasFocus() ? t.accent : underMouse() ? t.muted : t.border));
+        p.setBrush(underMouse() ? t.hover : t.paper);
+        p.drawRoundedRect(QRectF(rect()).adjusted(.5, .5, -.5, -.5), 9, 9);
+        icon().paint(&p, QRect(11, (height() - 16) / 2, 16, 16));
+        int right = width() - 12;
+        QFont font(instrumentFamily());
+        font.setPixelSize(12);
+        p.setFont(font);
+        p.setPen(t.muted);
+        const int hint = p.fontMetrics().horizontalAdvance("Ctrl P");
+        if (width() > 210) {
+            p.drawText(QRect(right - hint, 0, hint, height()), Qt::AlignVCenter, "Ctrl P");
+            right -= hint + 10;
+        }
+        font.setFamily(sansFamily());
+        p.setFont(font);
+        p.setPen(underMouse() ? t.text : t.muted);
+        if (right - 35 > 30)
+            p.drawText(QRect(35, 0, right - 35, height()), Qt::AlignVCenter,
+                       p.fontMetrics().elidedText(text(), Qt::ElideRight, right - 35));
     }
 };
 
@@ -153,6 +252,7 @@ MainWindow::MainWindow(Database* database, QWidget* parent)
     setWindowTitle(NocturneBrand::chineseName());
     setWindowIcon(NocturneBrand::appIcon());
     qApp->setStyle(QStringLiteral("Fusion"));
+    loadThemeFiles();
     NocturneUi::setTheme(QSettings().value(QStringLiteral("appearance/theme"),
                                           QStringLiteral("night")).toString());
     NocturneUi::setProfile(NocturneUi::readLayout());
@@ -236,6 +336,9 @@ void MainWindow::ensureWorkspace()
         refreshNotes(m_currentNoteId,NotebookTree::Refresh::Preserve);
     });
     indexRefresh->start();
+    updateSky();
+    if (HomeView::opensAtLaunch() && !qApp->property("openStyleLibraryOnLaunch").toBool())
+        QTimer::singleShot(0, this, &MainWindow::showHome);
     if (qApp->property("openStyleLibraryOnLaunch").toBool()) {
         QSettings().remove("styles/showOnNextLaunch");
         QTimer::singleShot(200, this, &MainWindow::showStyleLibrary);
@@ -285,26 +388,51 @@ void MainWindow::buildUi()
     auto* logoCell = new QWidget(titleBar);
     logoCell->setObjectName(QStringLiteral("logoCell"));
     logoCell->setFixedSize(56, 46);
-    auto* logo = new MoonLogo(logoCell, 32);
-    logo->move(12, 7);
+    m_homeButton = new HomeButton(logoCell);
+    m_homeButton->setObjectName("homeButton");
+    m_homeButton->setCheckable(true);
+    m_homeButton->setProperty("windowChromeInteractive", true);
+    m_homeButton->setFocusPolicy(Qt::NoFocus);
+    m_homeButton->setAccessibleName(QStringLiteral("今夜"));
+    m_homeButton->setToolTip(QStringLiteral("今夜：星空、接着写和未完的事 · Ctrl+Shift+H"));
+    m_homeButton->setGeometry(8, 4, 40, 38);
     titleRow->addWidget(logoCell);
-    titleRow->addSpacing(16);
+    titleRow->addSpacing(8);
     auto* brand = new QLabel(qApp->property("automationProfile").toBool()
         ? QStringLiteral("夜航 · 测试") : NocturneBrand::chineseName(), titleBar);
     brand->setObjectName(QStringLiteral("titleBrandName"));
     titleRow->addWidget(brand);
-    titleRow->addSpacing(11);
-    auto* english = new QLabel(QStringLiteral("NOCTURNE"), titleBar);
-    english->setObjectName(QStringLiteral("titleBrandEnglish"));
-    titleRow->addWidget(english);
-    titleRow->addSpacing(28);
+    titleRow->addSpacing(18);
     m_appMenuBar = new QMenuBar(titleBar);
     m_appMenuBar->setObjectName(QStringLiteral("appMenuBar"));
     m_appMenuBar->setNativeMenuBar(false);
     m_appMenuBar->setProperty("windowChromeInteractive", true);
     m_appMenuBar->setFixedHeight(34);
     titleRow->addWidget(m_appMenuBar, 0, Qt::AlignVCenter);
-    titleRow->addWidget(new OrbitStrip(titleBar), 1);
+    titleRow->addSpacing(20);
+    titleRow->addStretch(1);
+    auto* commands = new CommandField(titleBar);
+    commands->setObjectName("commandField");
+    commands->setProperty("windowChromeInteractive", true);
+    commands->setFocusPolicy(Qt::NoFocus);
+    commands->setText(QStringLiteral("搜索笔记或命令"));
+    commands->setToolTip(QStringLiteral("航令：找到任何笔记，或直接执行菜单里的命令 · Ctrl+P"));
+    setGlyph(commands, Glyph::Search);
+    titleRow->addWidget(commands, 12);
+    titleRow->addStretch(1);
+    titleRow->addSpacing(20);
+    m_skyButton = new QToolButton(titleBar);
+    m_skyButton->setObjectName("skyButton");
+    m_skyButton->setProperty("windowChromeInteractive", true);
+    m_skyButton->setFocusPolicy(Qt::NoFocus);
+    m_skyButton->setCheckable(true);
+    m_skyButton->setToolTip(m_homeButton->toolTip());
+    m_skyButton->setIconSize(QSize(20, 20));
+    m_skyButton->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
+    titleRow->addWidget(m_skyButton);
+    connect(commands, &QToolButton::clicked, this, &MainWindow::showCommandPalette);
+    for (auto* button : {m_homeButton, m_skyButton})
+        connect(button, &QToolButton::clicked, this, [this] { homeActive() ? void(showNotes()) : showHome(); });
     auto* appearance = new QToolButton(titleBar);
     appearance->setObjectName("appearanceButton");
     appearance->setProperty("windowChromeInteractive", true);
@@ -314,7 +442,7 @@ void MainWindow::buildUi()
     appearance->setToolButtonStyle(Qt::ToolButtonTextBesideIcon);
     setGlyph(appearance, Glyph::Palette);
     titleRow->addWidget(appearance);
-    titleRow->addSpacing(14);
+    titleRow->addSpacing(8);
     connect(appearance, &QToolButton::clicked, this, &MainWindow::showAppearance);
 
     auto windowButton = [titleBar, titleRow](Glyph glyph, const QString& name, const QString& tip) {
@@ -336,8 +464,9 @@ void MainWindow::buildUi()
     shell->addWidget(titleBar);
 
     auto* content = new QFrame(central);
+    content->setObjectName("workspaceContent");
     auto* row = new QHBoxLayout(content);
-    row->setContentsMargins(0, 0, 0, 0);
+    row->setContentsMargins(0, 0, 8, 8);
     row->setSpacing(0);
     auto* rail = new QFrame(content);
     rail->setObjectName(QStringLiteral("toolRail"));
@@ -380,11 +509,6 @@ void MainWindow::buildUi()
     m_themeButton->setPopupMode(QToolButton::InstantPopup);
     m_settingsButton = railButton(Glyph::Settings, "settingsButton", QStringLiteral("快捷设置与本地备份"));
     m_settingsButton->setPopupMode(QToolButton::InstantPopup);
-    auto* local = new QLabel(QStringLiteral("●"), rail);
-    local->setObjectName(QStringLiteral("saveState"));
-    local->setToolTip(QStringLiteral("所有笔记保存在本机"));
-    local->setAlignment(Qt::AlignCenter);
-    railLayout->addWidget(local);
     row->addWidget(rail);
 
     m_workspaceStack = new QStackedWidget(content);
@@ -397,7 +521,7 @@ void MainWindow::buildUi()
     m_workspaceStack->addWidget(notesWorkspace);
     row->addWidget(m_workspaceStack, 1);
 
-    m_navigation = new NocturneGlassPanel(false, content);
+    m_navigation = new NocturneGlassPanel(content);
     m_navigation->setObjectName(QStringLiteral("navigation"));
     m_navigation->setFixedWidth(profile().navigationWidth);
     auto* nav = new QVBoxLayout(m_navigation);
@@ -760,6 +884,7 @@ void MainWindow::buildUi()
     columnRow->addStretch();
     columnRow->addWidget(m_writingColumn, 1);
     columnRow->addStretch();
+    m_depthRuler = new DepthRuler(m_editor, writingHost);
     m_documentStack->addWidget(writingHost);
 
     auto* empty = new QWidget(m_documentStack);
@@ -768,7 +893,7 @@ void MainWindow::buildUi()
     emptyLayout->setContentsMargins(40, 40, 40, 60);
     emptyLayout->setSpacing(18);
     emptyLayout->addStretch();
-    emptyLayout->addWidget(new MoonLogo(empty,64),0,Qt::AlignHCenter);
+    emptyLayout->addWidget(new TonightMoon(empty),0,Qt::AlignHCenter);
     m_emptyHeading = new QLabel(QStringLiteral("新的灵感，还在路上"), empty);
     m_emptyHeading->setObjectName(QStringLiteral("emptyHeading"));
     m_emptyHeading->setAlignment(Qt::AlignCenter);
@@ -820,7 +945,7 @@ void MainWindow::buildUi()
     m_catalogStack->addWidget(editorPane);
     noteRow->addWidget(m_catalogStack, 1);
 
-    m_todoPane = new NocturneGlassPanel(true, content);
+    m_todoPane = new NocturneGlassPanel(content);
     m_todoPane->setObjectName(QStringLiteral("todoPane"));
     m_todoPane->setFixedWidth(260);
     auto* todos = new QVBoxLayout(m_todoPane);
@@ -936,13 +1061,12 @@ void MainWindow::buildUi()
             auto* search = m_styleLibrary->findChild<QLineEdit*>("styleProjectSearch");
             search->setFocus(); search->selectAll(); return;
         }
-        m_searchRevealed = !profile().directory;
-        m_focusMode = false; m_narrowTodoOverride = false; updateAdaptiveLayout();
-        m_searchEdit->setFocus(); m_searchEdit->selectAll();
+        revealSearch();
     });
     auto* escape = new QShortcut(QKeySequence(Qt::Key_Escape), this);
     connect(escape, &QShortcut::activated, this, [this, focusBody] {
-        if (m_focusMode) toggleFocusMode();
+        if (homeActive()) showNotes();
+        else if (m_focusMode) toggleFocusMode();
         else if (m_searchEdit->hasFocus()) {
             m_searchEdit->clear();
             if (m_searchTimer->isActive()) refreshNotes(m_currentNoteId, NotebookTree::Refresh::Reveal);
@@ -952,8 +1076,23 @@ void MainWindow::buildUi()
         }
     });
     updateWindowChrome();
+    auto* skyClock = new QTimer(this);
+    skyClock->setObjectName("skyClock");
+    skyClock->setInterval(5 * 60 * 1000);
+    connect(skyClock, &QTimer::timeout, this, [this] { if (isVisible() && !isMinimized()) updateSky(); });
+    skyClock->start();
 }
 
+void MainWindow::revealSearch()
+{
+    if (!showNotes()) return;
+    m_searchRevealed = !NocturneUi::profile().directory;
+    m_focusMode = false;
+    m_narrowTodoOverride = false;
+    updateAdaptiveLayout();
+    m_searchEdit->setFocus();
+    m_searchEdit->selectAll();
+}
 
 void MainWindow::buildMenus()
 {
@@ -975,17 +1114,9 @@ void MainWindow::buildMenus()
         connect(action, &QAction::triggered, this, [this, id] { chooseLayout(id); });
     }
     appearanceMenu->addSection(QStringLiteral("配色"));
-    auto* themeGroup = new QActionGroup(this);
-    for (const auto& palette : NocturneUi::availableThemes()) {
-        QAction* action = appearanceMenu->addAction(palette.name);
-        action->setObjectName(QStringLiteral("theme_%1").arg(palette.id));
-        action->setData(palette.id);
-        action->setCheckable(true);
-        action->setChecked(palette.id == NocturneUi::theme().id);
-        themeGroup->addAction(action);
-        m_themeActions.append(action);
-        connect(action, &QAction::triggered, this, [this, action] { chooseTheme(action->data().toString()); });
-    }
+    m_themeGroup = new QActionGroup(this);
+    m_appearanceMenu = appearanceMenu;
+    rebuildThemeMenu();
     m_themeButton->setMenu(appearanceMenu);
     auto* settingsMenu = new QMenu(this);
     settingsMenu->addMenu(appearanceMenu);
@@ -1054,6 +1185,11 @@ void MainWindow::buildMenus()
     stickyAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+N")));
 
     auto* manageMenu = m_appMenuBar->addMenu(QStringLiteral("管理(&M)"));
+    auto* homeAction = manageMenu->addAction(QStringLiteral("今夜 · 星空与近航"), this, &MainWindow::showHome);
+    homeAction->setObjectName("homeAction");
+    homeAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+H")));
+    NocturneUi::setGlyph(homeAction, NocturneUi::Glyph::Moon);
+    manageMenu->addSeparator();
     auto* stylesAction=manageMenu->addAction(QStringLiteral("前端风格库 · 网页与素材…"),this,&MainWindow::showStyleLibrary);
     stylesAction->setObjectName("styleLibraryAction");
     auto* memoryAction=manageMenu->addAction(QStringLiteral("AI 资料库 · 项目航图…"),this,&MainWindow::showMemoryLibrary);
@@ -1076,6 +1212,9 @@ void MainWindow::buildMenus()
     QAction* deleteFolderAction = manageMenu->addAction(QStringLiteral("删除当前分组…"));
 
     auto* helpMenu = m_appMenuBar->addMenu(QStringLiteral("帮助(&H)"));
+    auto* commandAction = helpMenu->addAction(QStringLiteral("航令 · 搜索笔记或命令…"), this, &MainWindow::showCommandPalette);
+    commandAction->setObjectName("commandPaletteAction");
+    commandAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+P")));
     QAction* shortcutHelp = helpMenu->addAction(QStringLiteral("快捷键说明"));
     connect(shortcutHelp, &QAction::triggered, this, [this] {
         NocturneDialogs::information(this,
@@ -1083,7 +1222,9 @@ void MainWindow::buildMenus()
                                  QStringLiteral("%1　全局新建桌面便签\n"
                                                 "Ctrl+Shift+N　窗口内新建桌面便签\n"
                                                 "Ctrl+N　　　新建笔记\n"
+                                                "Ctrl+P　　　航令，搜索笔记或执行任何命令\n"
                                                 "Ctrl+K　　　搜索笔记，回车打开结果\n"
+                                                "Ctrl+Shift+H　今夜星空与近航\n"
                                                 "标题回车　　进入正文\n"
                                                 "F11 / Esc　　进入 / 退出专注\n"
                                                 "Ctrl+O　　　导入文档\n"
@@ -1211,6 +1352,33 @@ void MainWindow::applyTheme()
     for (QAction* action : m_layoutActions)
         action->setChecked(action->data().toString() == NocturneUi::profile().id);
     updateAdaptiveLayout();
+    updateSky();
+}
+
+QStringList MainWindow::loadThemeFiles()
+{
+    const auto files = NocturneUi::readThemeFiles(m_database->dataDirectory());
+    NocturneUi::setCustomThemes(files.themes);
+    QPixmapCache::clear();
+    m_editorTheme.clear(); // the same file may now hold different colours
+    if (m_appearanceMenu) rebuildThemeMenu();
+    return files.problems;
+}
+
+void MainWindow::rebuildThemeMenu()
+{
+    qDeleteAll(m_themeActions);
+    m_themeActions.clear();
+    for (const auto& palette : NocturneUi::availableThemes()) {
+        QAction* action = m_appearanceMenu->addAction(palette.name);
+        action->setObjectName(QStringLiteral("theme_%1").arg(palette.id));
+        action->setData(palette.id);
+        action->setCheckable(true);
+        action->setChecked(palette.id == NocturneUi::theme().id);
+        m_themeGroup->addAction(action);
+        m_themeActions.append(action);
+        connect(action, &QAction::triggered, this, [this, id = palette.id] { chooseTheme(id); });
+    }
 }
 
 void MainWindow::chooseTheme(const QString& id)
@@ -1272,7 +1440,6 @@ void MainWindow::updateAdaptiveLayout()
     const int inset = p.compact || m_navigation->width() < 260 ? 10 : 16;
     m_navigation->layout()->setContentsMargins(inset, p.compact ? 10 : 18, inset, scenery + 12);
     m_navigation->layout()->setSpacing(p.compact ? 5 : 9);
-    m_navigation->setLandscapeHeight(scenery);
     if (m_styleLibrary) {
         m_styleLibrary->setNavigationWidth(m_navigation->width());
         m_styleLibrary->setNavigationVisible(!m_focusMode);
@@ -1283,9 +1450,15 @@ void MainWindow::updateAdaptiveLayout()
     if (auto* rail = findChild<QFrame*>("toolRail"))
         rail->setVisible(railVisible);
     m_navigation->setVisible(navigation);
+    // The sea view belongs to the hull, so it runs under the rail as well.
+    static_cast<NocturneBackdrop*>(centralWidget())->setScene(
+        navigation && m_workspaceStack->currentIndex() == 0 ? (railVisible ? 56 : 0) + m_navigation->width() : 0,
+        navigation && m_workspaceStack->currentIndex() == 0 ? scenery : 0, p.landscape);
+    findChild<QFrame*>("workspaceContent")->layout()->setContentsMargins(railVisible || navigation ? 0 : 8, 0, showTodo ? 0 : 8, 8);
+    if (m_depthRuler) m_depthRuler->setAllowed(!m_outline || !m_outline->isVisibleTo(m_outline->parentWidget()));
     m_directorySwitch->setChecked(navigation);
     const int editorWidth = width() - (railVisible ? 56 : 0) - (navigation ? m_navigation->width() : 0)
-        - (showTodo ? m_todoPane->width() : 0);
+        - (showTodo ? m_todoPane->width() : 8);
     const bool compactTools = editorWidth < 678;
     for (auto* button : {m_focusButton, m_outlineButton, m_todoToggleButton, m_openStickyButton})
         button->setToolButtonStyle(compactTools || reading ? Qt::ToolButtonIconOnly : Qt::ToolButtonTextBesideIcon);
@@ -1374,6 +1547,8 @@ void MainWindow::updateDocumentInfo()
         && m_currentNoteKind != QStringLiteral("sticky")&&!pdf);
     m_outline->setVisible(exists && m_outlineRequested&&!pdf);
     updateWordCount();
+    if (auto* rule = static_cast<PageRule*>(m_writingColumn->findChild<QWidget*>("pageRule")))
+        rule->setNight(exists ? m_currentCreatedAt : QDateTime());
     m_noteMeta->setText(exists
         ? QStringLiteral("%1  ·  %2").arg(
             m_currentCreatedAt.toLocalTime().toString(QStringLiteral("yyyy年M月d日")),
@@ -1551,7 +1726,9 @@ void MainWindow::ensureFirstNote()
         "<ul><li>按 <b>Ctrl+N</b> 新建笔记，用 <b>Ctrl+K</b> 寻找文字；</li>"
         "<li>按 <b>%1</b>，随时记下一枚桌面便签；</li>"
         "<li>按 <b>F11</b> 进入专注，留一整页给此刻的想法；</li>"
-        "<li>点左下角的调色盘，选择夜航、雾港、月白或星海。</li></ul>"
+        "<li>按 <b>Ctrl+P</b> 唤出航令，任何笔记和命令都能从这里抵达；</li>"
+        "<li>点左上角的月亮，看看今夜真实的星空；</li>"
+        "<li>点左下角的调色盘，换一种夜色。</li></ul>"
         "<p>文字会自动保存在本机。图片也可以直接粘贴或拖入。</p>"
         "<p><i>不必急着抵达。写下来，就是一次出发。</i></p>")
                              .arg(hotkey);
@@ -1917,9 +2094,6 @@ void MainWindow::collectStickies()
     layout->setContentsMargins(28, 24, 28, 22);
     layout->setSpacing(11);
 
-    auto* eyebrow = new QLabel(QStringLiteral("NOCTURNE · DESK NOTES"), &dialog);
-    eyebrow->setObjectName(QStringLiteral("collectEyebrow"));
-    layout->addWidget(eyebrow);
     auto* heading = new QLabel(QStringLiteral("收舟入册"), &dialog);
     heading->setObjectName(QStringLiteral("collectHeading"));
     QFont headingFont(NocturneUi::serifFamily(), 22);
@@ -2088,9 +2262,6 @@ void MainWindow::configureGlobalHotkey()
     layout->setContentsMargins(28, 24, 28, 22);
     layout->setSpacing(12);
 
-    auto* eyebrow = new QLabel(QStringLiteral("NOCTURNE · SUMMON"), &dialog);
-    eyebrow->setObjectName(QStringLiteral("hotkeyEyebrow"));
-    layout->addWidget(eyebrow);
     auto* heading = new QLabel(QStringLiteral("唤笺快捷键"), &dialog);
     heading->setObjectName(QStringLiteral("hotkeyHeading"));
     QFont headingFont(NocturneUi::serifFamily(), 22);
@@ -2727,6 +2898,7 @@ void MainWindow::refreshTodos()
     }
     m_todoSummaryLabel->setText(todos.isEmpty() ? QStringLiteral("暂无待办，留一点空白。")
         : QStringLiteral("%1 / %2  已完成").arg(completed).arg(todos.size()));
+    if (homeActive()) refreshHome();
     m_todoProgress->setRange(0, qMax(1, static_cast<int>(todos.size())));
     m_todoProgress->setValue(completed);
 }

@@ -30,19 +30,28 @@
 
 QColor workStageColor(WorkStage stage)
 {
+    QColor color("#8A9FB4");
     switch (stage)
     {
     case WorkStage::Idea:
-        return QColor("#E8C787");
+        color = QColor("#E8C787");
+        break;
     case WorkStage::InProgress:
-        return QColor("#70CEEE");
+        color = QColor("#70CEEE");
+        break;
     case WorkStage::Completed:
-        return QColor("#8AD4AF");
+        color = QColor("#8AD4AF");
+        break;
     case WorkStage::Paused:
-        return QColor("#B09DCB");
+        color = QColor("#B09DCB");
+        break;
     default:
-        return QColor("#8A9FB4");
+        break;
     }
+    // The same hues must stay legible as ink on the light sheet.
+    if (NocturneUi::theme().paper.lightness() > 128)
+        return QColor::fromHsv(color.hsvHue(), std::min(255, color.hsvSaturation() + 90), 145);
+    return NocturneUi::sceneColor(color);
 }
 
 namespace
@@ -665,19 +674,23 @@ void StarMapCanvas::paintEvent(QPaintEvent *)
 {
     QPainter p(this);
     p.setRenderHint(QPainter::Antialiasing);
-    p.fillRect(rect(), QColor("#060E1C"));
+    const auto &t = NocturneUi::theme();
+    const bool ink = t.paper.lightness() > 128;
+    QPainterPath sheet;
+    sheet.addRoundedRect(rect(), NocturneUi::SheetRadius, NocturneUi::SheetRadius);
+    p.fillPath(sheet, t.paper);
     QRadialGradient sky(width() * .53, height() * .46, std::max(width(), height()) * .62);
-    sky.setColorAt(0, QColor("#10283D"));
-    sky.setColorAt(.55, QColor("#0B1A30"));
-    sky.setColorAt(1, QColor("#060E1C"));
-    p.fillRect(rect(), sky);
+    sky.setColorAt(0, alpha(t.glow, ink ? 60 : 120));
+    sky.setColorAt(.55, alpha(t.glow, ink ? 25 : 45));
+    sky.setColorAt(1, alpha(t.glow, 0));
+    p.fillPath(sheet, sky);
     p.setPen(Qt::NoPen);
     for (quint32 i = 0; i < 240; ++i)
     {
         const quint32 seed = (i + 1) * 2654435761u;
         const float x = (seed % 10007) / 10007.f;
         const float y = ((seed >> 8) % 9973) / 9973.f;
-        p.setBrush(QColor(155, 199, 226, 25 + seed % 65));
+        p.setBrush(alpha(t.star, 25 + seed % 65));
         const float r = seed % 23 == 0 ? 1.2f : .55f;
         p.drawEllipse(QPointF(x * width(), y * height()), r, r);
     }
@@ -714,7 +727,7 @@ void StarMapCanvas::paintEvent(QPaintEvent *)
         if (a.depth <= std::max(5.f, m_distance * .025f) || b.depth <= std::max(5.f, m_distance * .025f))
             continue;
         const bool related = active >= 0 && (link.a == active || link.b == active);
-        const auto color = link.manual ? QColor("#89D9F1") : workStageColor(m_stars[link.b].metadata.stage);
+        const auto color = link.manual ? t.star : workStageColor(m_stars[link.b].metadata.stage);
         const int opacity = related ? 185 : active >= 0 ? 18 : link.manual ? 100 : 52;
         const auto path = linkPath(link);
         if (related)
@@ -742,7 +755,7 @@ void StarMapCanvas::paintEvent(QPaintEvent *)
         if (!v.visible)
             continue;
         const bool lit = active < 0 || m_highlight[i];
-        const auto color = i == 0 ? QColor("#D6E9F8") : workStageColor(s.metadata.stage);
+        const auto color = i == 0 ? t.star : workStageColor(s.metadata.stage);
         const float haloRadius = v.radius * (i == active ? 4.8f : 3.4f);
         QRadialGradient halo(v.point, haloRadius);
         halo.setColorAt(0, alpha(color, lit ? 145 : 25));
@@ -753,7 +766,7 @@ void StarMapCanvas::paintEvent(QPaintEvent *)
         p.drawEllipse(v.point, haloRadius, haloRadius);
         p.setBrush(alpha(color, lit ? 235 : 58));
         p.drawEllipse(v.point, v.radius, v.radius);
-        p.setBrush(alpha(QColor("#F5FCFF"), lit ? 230 : 55));
+        p.setBrush(alpha(ink ? t.paper : t.heading, lit ? 230 : 55));
         p.drawEllipse(v.point, v.radius * .36, v.radius * .36);
         if (s.key.kind == ItemKind::Folder)
         {
@@ -816,24 +829,20 @@ void StarMapCanvas::paintEvent(QPaintEvent *)
             continue;
         occupied.append(box);
         p.setPen(Qt::NoPen);
-        p.setBrush(QColor(6, 14, 28, i == active ? 235 : 175));
-        p.drawRoundedRect(box, 4, 4);
+        p.setBrush(alpha(t.paper, i == active ? 240 : 190));
+        p.drawRoundedRect(box, 6, 6);
         p.setFont(font);
-        p.setPen(i == active                      ? QColor("#F4F9FF")
-                 : s.key.kind == ItemKind::Folder ? QColor("#D5E5F2")
-                                                  : QColor("#9DB5C9"));
+        p.setPen(i == active || s.key.kind == ItemKind::Folder ? t.heading : t.muted);
         p.drawText(box, Qt::AlignCenter, label);
     }
     p.setOpacity(1);
-    p.setPen(QColor("#56758F"));
     p.setFont(QFont(NocturneUi::sansFamily(), 9));
-    p.drawText(QRect(22, 18, width() - 44, 22), Qt::AlignLeft, QStringLiteral("夜航  /  立体星图"));
     if (active >= 0)
     {
         const auto &s = m_stars[active];
         const QString detail = stageLabel(s.metadata.stage) + "  ·  " + purposeLabel(s.metadata.purpose) +
                                QStringLiteral("  ·  %1 个相邻节点").arg(s.adjacent.size());
-        p.setPen(QColor("#92B4CD"));
+        p.setPen(t.text);
         p.drawText(QRect(22, height() - 32, width() - 44, 22), Qt::AlignLeft, detail);
     }
 }
@@ -879,16 +888,27 @@ StarMapView::StarMapView(QWidget *parent) : QWidget(parent)
     });
     auto *legend = new QLabel(this);
     legend->setObjectName("starMapLegend");
-    QString text;
-    for (const auto stage : workStages())
-        text += QString("<span style='color:%1'>● %2</span>　")
-                    .arg(workStageColor(stage).name(), stageLabel(stage));
-    legend->setText(text + QStringLiteral("<br>实线：目录归属　虚线：手动关联　｜　拖动旋转 · "
-                                          "Shift／中键平移 · 滚轮缩放 · 单击聚焦 · 双击打开 · 右键管理"));
+    m_legend = legend;
+    updateLegend();
     legend->setContentsMargins(18, 8, 18, 10);
     legend->setWordWrap(true);
     layout->addWidget(legend);
     connect(m_showNotes, &QCheckBox::toggled, this, &StarMapView::notesVisibilityChanged);
+}
+void StarMapView::updateLegend()
+{
+    QString text;
+    for (const auto stage : workStages())
+        text += QString("<span style='color:%1'>● %2</span>　")
+                    .arg(workStageColor(stage).name(), stageLabel(stage));
+    m_legend->setText(text + QStringLiteral("<br>实线：目录归属　虚线：手动关联　｜　拖动旋转 · "
+                                            "Shift／中键平移 · 滚轮缩放 · 单击聚焦 · 双击打开 · 右键管理"));
+}
+void StarMapView::changeEvent(QEvent *event)
+{
+    QWidget::changeEvent(event);
+    if (event->type() == QEvent::StyleChange && m_legend)
+        updateLegend();
 }
 void StarMapView::releaseScene()
 {

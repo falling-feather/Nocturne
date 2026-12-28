@@ -34,12 +34,13 @@ void MainWindow::showStyleLibrary()
     findChild<QToolButton*>("styleLibraryButton")->setChecked(true);
     updateWorkspaceActions();
     updateAdaptiveLayout();
+    updateSky();
 }
 
 bool MainWindow::showNotes()
 {
     if (m_workspaceStack->currentIndex() == 0) return true;
-    if (m_styleLibrary && !m_styleLibrary->prepareToLeave()) {
+    if (!homeActive() && m_styleLibrary && !m_styleLibrary->prepareToLeave()) {
         findChild<QToolButton*>("libraryButton")->setChecked(false);
         return false;
     }
@@ -49,6 +50,7 @@ bool MainWindow::showNotes()
     findChild<QToolButton*>("styleLibraryButton")->setChecked(false);
     updateWorkspaceActions();
     updateAdaptiveLayout();
+    updateSky();
     return true;
 }
 

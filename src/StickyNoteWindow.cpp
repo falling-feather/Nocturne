@@ -107,7 +107,7 @@ StickyNoteWindow::StickyNoteWindow(Database* db, qint64 noteId, QWidget* parent)
     heading->setSpacing(8);
     heading->addWidget(brandIcon);
     heading->addWidget(title);
-    heading->addWidget(new OrbitStrip(header),1);
+    heading->addStretch(1);
 
     heading->addWidget(pinButton_);
     heading->addWidget(settingsButton);

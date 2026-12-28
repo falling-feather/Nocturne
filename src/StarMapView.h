@@ -24,12 +24,15 @@ class StarMapView final : public QWidget
     void notesVisibilityChanged();
 
   protected:
+    void changeEvent(QEvent *event) override;
     void hideEvent(QHideEvent *event) override;
     void showEvent(QShowEvent *event) override;
 
   private:
     StarMapCanvas *m_canvas = nullptr;
+    void updateLegend();
     QLabel *m_summary = nullptr;
+    QLabel *m_legend = nullptr;
     QCheckBox *m_showNotes = nullptr;
 };
 QColor workStageColor(WorkStage stage);

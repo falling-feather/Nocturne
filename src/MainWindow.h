@@ -20,6 +20,9 @@ class DocumentOutline;
 class StyleLibraryView;
 class PdfReader;
 class StarMapView;
+class HomeView;
+class DepthRuler;
+class QActionGroup;
 
 class QAction;
 class QCloseEvent;
@@ -73,6 +76,8 @@ private:
     void buildTray();
     void applyTheme();
     void chooseTheme(const QString& id);
+    QStringList loadThemeFiles();
+    void rebuildThemeMenu();
     void chooseLayout(const QString& id);
     void showAppearance();
     void toggleFocusMode();
@@ -117,6 +122,13 @@ private:
     void showStorageSettings();
     void showStorageSpace();
     bool showNotes();
+    void showHome();
+    void refreshHome();
+    bool homeActive() const;
+    void chooseLatitude();
+    void updateSky();
+    void showCommandPalette();
+    void revealSearch();
     void updateWorkspaceActions();
     bool applyReviewedMarkdown(const QJsonObject& entry, const QString& markdown, QString* error);
     void showVoiceInput();
@@ -233,6 +245,11 @@ private:
     QList<FolderRecord> m_catalogFolders;
     bool m_graphActive = false;
     StyleLibraryView* m_styleLibrary = nullptr;
+    HomeView* m_home = nullptr;
+    bool m_togglingHomeTodo = false;
+    DepthRuler* m_depthRuler = nullptr;
+    QToolButton* m_homeButton = nullptr;
+    QToolButton* m_skyButton = nullptr;
     QFrame* m_todoPane = nullptr;
     QFrame* m_formatBar = nullptr;
     QWidget* m_writingColumn = nullptr;
@@ -251,6 +268,8 @@ private:
     QToolButton* m_openStickyButton = nullptr;
     QAction* m_focusAction = nullptr;
     QList<QAction*> m_themeActions;
+    QActionGroup* m_themeGroup = nullptr;
+    QMenu* m_appearanceMenu = nullptr;
     QString m_editorTheme;
     QList<QAction*> m_layoutActions;
     QToolButton* m_directorySwitch = nullptr;

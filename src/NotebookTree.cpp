@@ -79,30 +79,55 @@ void NotebookTree::drawRow(QPainter* painter, const QStyleOptionViewItem& option
     if (selected || hovered) {
         painter->setPen(Qt::NoPen);
         painter->setBrush(selected ? t.selected : t.hover);
-        painter->drawRoundedRect(row.adjusted(0,1,-1,-1),7,7);
-        if (selected && !folder) {
+        painter->drawRoundedRect(row.adjusted(0,1,-1,-1),8,8);
+    }
+    int textLeft = indent + 25;
+    if (folder) {
+        if (item->childCount() || item->childIndicatorPolicy()==QTreeWidgetItem::ShowIndicator)
+            icon(item->isExpanded()?Glyph::Chevron:Glyph::ArrowRight).paint(painter,indent+3,mid-6,13,13);
+        // Ordinary folders need no picture; shared AI libraries keep their compass.
+        if (item->data(Qt::UserRole + 101).toBool()) {
+            item->icon(0).paint(painter,QRect(textLeft,mid-8,16,16));
+            textLeft += 23;
+        }
+    } else {
+        // Notes are waypoints on a course; the lit one is where you are.
+        const qreal x = indent - indentation() + 9.5, y = mid + .5;
+        const auto* parent = item->parent();
+        const bool last = !parent || parent->child(parent->childCount()-1) == item;
+        textLeft = indent - indentation() + 25;
+        painter->setPen(QPen(t.border,1));
+        painter->drawLine(QPointF(x,row.top()),QPointF(x,y-5));
+        if (!last) painter->drawLine(QPointF(x,y+5),QPointF(x,row.bottom()+1));
+        if (selected) {
+            QRadialGradient light(QPointF(x,y),10);
+            QColor glow = t.accent;
+            glow.setAlpha(110); light.setColorAt(0,glow);
+            glow.setAlpha(0); light.setColorAt(1,glow);
+            painter->setPen(Qt::NoPen);
+            painter->setBrush(light);
+            painter->drawEllipse(QPointF(x,y),10,10);
             painter->setBrush(t.accent);
-            painter->drawRoundedRect(QRect(1,mid-8,3,17),1.5,1.5);
+            painter->drawEllipse(QPointF(x,y),3.4,3.4);
+        } else {
+            painter->setPen(QPen(hovered ? t.text : t.muted,1.1));
+            painter->setBrush(Qt::NoBrush);
+            painter->drawEllipse(QPointF(x,y),2.7,2.7);
         }
     }
-    if (folder && (item->childCount() || item->childIndicatorPolicy()==QTreeWidgetItem::ShowIndicator)) {
-        icon(item->isExpanded()?Glyph::Chevron:Glyph::ArrowRight).paint(painter,indent+2,mid-7,14,14);
-    }
-    const auto iconBox = QRect(indent+indentation()+2,mid-9,18,18);
-    item->icon(0).paint(painter,iconBox,Qt::AlignCenter,QIcon::Normal,
-                        selected || item->isExpanded() ? QIcon::On : QIcon::Off);
     QFont font(sansFamily());
     font.setPixelSize(profile().compact ? 13 : 14);
-    font.setWeight(folder || selected ? QFont::Medium : QFont::Normal);
+    font.setWeight(folder ? QFont::Medium : QFont::Normal);
     painter->setFont(font);
-    painter->setPen(selected ? t.accent : t.text);
+    painter->setPen(selected || folder ? t.heading : t.text);
     const auto count = item->text(1);
     const int labelWidth = count.isEmpty() ? 10 : painter->fontMetrics().horizontalAdvance(count)+19;
-    const auto textBox = row.adjusted(iconBox.right()+9,0,-labelWidth,0);
+    const auto textBox = row.adjusted(textLeft,0,-labelWidth,0);
     painter->drawText(textBox,Qt::AlignLeft|Qt::AlignVCenter,
                       painter->fontMetrics().elidedText(item->text(0),Qt::ElideRight,qMax(0,textBox.width())));
     if (!count.isEmpty()) {
-        font.setFamily("Segoe UI");
+        font.setFamily(instrumentFamily());
+        font.setWeight(QFont::Normal);
         font.setPixelSize(12);
         painter->setFont(font);
         painter->setPen(t.muted);
@@ -326,9 +351,10 @@ void NotebookTree::setMemoryLibraries(const QList<MemoryLibraryRecord>& values)
 {
     m_memoryLibraries=values;
     const auto folderIcon = NocturneUi::icon(NocturneUi::Glyph::Folder);
-    for(auto* item:m_folders){item->setIcon(0,folderIcon);item->setToolTip(0,item->text(0));}
+    for(auto* item:m_folders){item->setIcon(0,folderIcon);item->setData(Qt::UserRole+101,false);item->setToolTip(0,item->text(0));}
     for(const auto& value:values)if(auto* item=m_folders.value(value.rootId)){
         item->setIcon(0,NocturneUi::icon(NocturneUi::Glyph::Memory,value.enabled?NocturneUi::theme().accent:NocturneUi::theme().muted));
+        item->setData(Qt::UserRole+101,true);
         item->setToolTip(0,QStringLiteral("%1 · AI 记忆组 · %2").arg(value.name,value.enabled?QStringLiteral("共享中"):QStringLiteral("未共享")));
     }
     viewport()->update();

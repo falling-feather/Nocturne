@@ -2,11 +2,16 @@
 #include "MainWindow.h"
 #include "NocturneDialogs.h"
 #include "NocturneStyle.h"
+#include "SkyPaint.h"
 
 #include <QAbstractButton>
 #include <QApplication>
 #include <QButtonGroup>
 #include <QCheckBox>
+#include <QDesktopServices>
+#include <QDir>
+#include <QFileInfo>
+#include <QFileSystemWatcher>
 #include <QGridLayout>
 #include <QHBoxLayout>
 #include <QLabel>
@@ -19,6 +24,8 @@
 #include <QScrollArea>
 #include <QSettings>
 #include <QSlider>
+#include <QTimer>
+#include <QUrl>
 #include <QVBoxLayout>
 
 namespace {
@@ -30,49 +37,71 @@ void drawLayout(QPainter& pen, const QRect& box, const LayoutProfile& design)
     pen.save();
     pen.translate(box.topLeft());
     pen.scale(box.width()/192.,box.height()/94.);
+    pen.setRenderHint(QPainter::Antialiasing);
     QPainterPath mask;
-    mask.addRoundedRect(0,0,192,94,6,6);
+    mask.addRoundedRect(0,0,192,94,7,7);
     pen.setClipPath(mask);
-    auto bar = [&](int x, int y, int w, int h, const QColor& color) {
-        pen.fillRect(QRect(x,y,w,h),color);
+    auto bar = [&](qreal x, qreal y, qreal w, qreal h, const QColor& color) {
+        pen.fillRect(QRectF(x,y,w,h),color);
+    };
+    auto dot = [&](qreal x, qreal y, qreal r, const QColor& color) {
+        pen.setPen(Qt::NoPen); pen.setBrush(color); pen.drawEllipse(QPointF(x,y),r,r);
     };
     const bool desk = design.id == "desk", reading = design.id == "reading";
-    const int rail = reading && !design.directory ? 0 : 12;
-    const int sidebar = design.directory ? qRound(design.navigationWidth*.15) : 0;
-    bar(0,0,192,94,t.paper);
-    bar(0,0,192,10,t.rail);
-    if (rail) {
-        bar(0,0,rail,94,t.rail);
-        for (int i=0;i<5;++i) bar(4,5+i*11,4,4,i==0?t.accent:t.muted);
+    const int rail = reading && !design.directory ? 0 : 11;
+    const int sidebar = design.directory ? qRound(design.navigationWidth*.145) : 0;
+    const int tasks = desk ? 36 : 0;
+    bar(0,0,192,94,t.rail);
+    if (sidebar && design.landscape) {
+        // Drawn from the same scene as the window, at a third of its size.
+        pen.save();
+        pen.translate(0,54);
+        pen.scale((rail+sidebar)/330.,40/236.);
+        paintHorizon(pen,QRect(0,0,330,236),design.landscape);
+        pen.restore();
     }
-    paintOrbits(pen,QRect(80,0,77,10),t.accent,design.landscape);
-    for (int i=0;i<3;++i) bar(164+i*9,4,4,2,t.muted);
+    dot(6,5.5,2,t.primary);
+    pen.setBrush(t.paper); pen.setPen(Qt::NoPen);
+    pen.drawRoundedRect(QRectF(78,3,36,5),2,2);
+    for (int i=0;i<3;++i) bar(170+i*7,5,3,1,t.muted);
+    if (rail) for (int i=0;i<4;++i) dot(6,17+i*9,1.5,t.muted);
     if (sidebar) {
-        bar(rail,10,sidebar,84,t.sidebar);
-        bar(17,16,sidebar-10,5,t.selected);
-        for (int y=26;y<(design.landscape?56:90);y+=design.compact?7:10)
-            bar(18,y,y==26?sidebar-17:sidebar-11,2,y==26?t.accent:t.muted);
-        paintHorizon(pen,QRect(rail,57,sidebar,37),t.sidebar,design.landscape);
-    }
-    if (desk) {
-        bar(149,10,43,84,t.sidebar);
-        bar(154,17,23,3,t.accent);
-        for (int i=0;i<5;++i) {
-            bar(154,27+9*i,3,3,i<2?t.accent:t.muted);
-            bar(161,27+9*i,i%2?23:17,2,t.muted);
+        const int bottom = design.landscape ? 54 : 88, step = design.compact ? 6 : 8;
+        bar(rail+4,15,9,3,t.heading);
+        int i = 0;
+        for (int y=26;y<bottom;y+=step,++i) {
+            if (i==1) dot(rail+5,y+.5,1.5,t.accent); else dot(rail+5,y+.5,1,t.muted);
+            bar(rail+10,y,(i%2?sidebar-20:sidebar-15),1.5,i==1?t.heading:t.muted);
         }
     }
-    const int available = (desk?149:192) - rail - sidebar;
-    const int w = qMin(available-(design.compact?12:23),qRound(design.writingWidth*.115));
-    const int x = rail+sidebar+(available-w)/2;
-    const int y = desk && design.formatting ? 30 : 22;
-    bar(reading?x+(w-39)/2:x,y,39,5,t.heading);
+    const int left = rail+sidebar ? rail+sidebar : 4;
+    const int sheet = 192-left-tasks-(tasks?0:4);
+    pen.setPen(Qt::NoPen);
+    pen.setBrush(t.paper);
+    pen.drawRoundedRect(QRectF(left,11,sheet,79),4,4);
+    if (tasks) {
+        bar(160,15,10,3,t.heading);
+        for (int i=0;i<5;++i) {
+            pen.setBrush(Qt::NoBrush); pen.setPen(QPen(t.muted,.8));
+            pen.drawEllipse(QPointF(162,27+9*i),1.8,1.8);
+            bar(167,26.4+9*i,i%2?20:14,1.3,t.muted);
+        }
+    }
+    const int w = qMin(sheet-(design.compact?10:18),qRound(design.writingWidth*.115));
+    const int x = left+(sheet-w)/2;
+    const int y = desk && design.formatting ? 32 : 23;
+    bar(reading?x+(w-34)/2.:x,y,34,4.5,t.heading);
+    if (reading) dot(x+w/2.,y+11,1.8,t.star);
     for (int i=0;i<(design.compact?6:4);++i)
-        bar(x,y+14+7*i,i==3?w-25:i%2?w-10:w,2,t.muted);
+        bar(x,y+17+6.5*i,i==3?w-25:i%2?w-8:w,1.4,t.muted);
     if (design.formatting) {
-        const int left = rail+sidebar+(desk?0:(available-81)/2), top = desk?10:77;
-        bar(left,top,81,11,t.selected);
-        for (int i=0;i<9;++i) bar(left+5+8*i,top+4,4,3,i==2?t.accent:t.muted);
+        const int top = desk?17:77;
+        if (!desk) {
+            pen.setBrush(t.panel); pen.setPen(QPen(t.border,.8));
+            pen.drawRoundedRect(QRectF(left+(sheet-74)/2.,top,74,9),4,4);
+        } else bar(left,27,sheet,.8,t.border);
+        const qreal start = desk ? left+6 : left+(sheet-74)/2.+6;
+        for (int i=0;i<8;++i) bar(start+8*i,top+(desk?2:3.7),3.5,2,t.muted);
     }
     pen.restore();
 }
@@ -89,10 +118,10 @@ protected:
         p.setRenderHint(QPainter::Antialiasing);
         const auto& t = theme();
         const int y = height()/2;
-        p.setBrush(isChecked()?t.accent:t.border);
+        p.setBrush(isChecked()?t.primary:t.border);
         p.setPen(hasFocus() || underMouse()?QPen(t.text):QPen(Qt::NoPen));
         p.drawRoundedRect(QRectF(1,y-9,32,18),9,9);
-        p.setBrush(isChecked()?t.accentText:t.muted);
+        p.setBrush(isChecked()?t.primaryText:t.muted);
         p.setPen(Qt::NoPen);
         p.drawEllipse(QPointF(isChecked()?24:10,y),6,6);
         p.setPen(t.text);
@@ -143,7 +172,7 @@ protected:
             const bool small = width() < 128;
             const int r = small ? 7 : 9;
             int x = small ? 15 : 23;
-            for (const auto& tone : {m_palette.rail,m_palette.muted,m_palette.accent}) {
+            for (const auto& tone : {m_palette.glow,m_palette.star,m_palette.accent}) {
                 p.setBrush(tone);
                 p.drawEllipse(QPoint(x,23),r,r);
                 x += r+3;
@@ -235,7 +264,7 @@ void MainWindow::showAppearance()
     auto* cards = new QHBoxLayout;
     auto* layouts = new QButtonGroup(&dialog);
     auto* palettes = new QButtonGroup(&dialog);
-    const QStringList hints{"月光与海岸", "静心读写", "多栏编辑"};
+    const QStringList hints{"海面星空与航线目录", "只留一页纸", "目录、正文与待办并排"};
     for (int i=0;i<layoutIds().size();++i) {
         const auto& id = layoutIds()[i];
         auto* choice = new Choice(contents,designs[id],hints[i]);
@@ -247,16 +276,38 @@ void MainWindow::showAppearance()
     page->addSpacing(3);
     section(QStringLiteral("配色"),QStringLiteral("所有布局共用"));
     auto* swatches = new QGridLayout;
-    const int swatchColumns = screenSize.width() < 500 ? 2 : 4;
-    int swatchIndex = 0;
-    for (const auto& t : availableThemes()) {
-        auto* choice = new Choice(contents,t);
-        palettes->addButton(choice);
-        choice->setProperty("designId",t.id);
-        swatches->addWidget(choice,swatchIndex/swatchColumns,swatchIndex%swatchColumns);
-        ++swatchIndex;
-    }
+    const int swatchColumns = screenSize.width() < 500 ? 2 : 5;
+    auto fillSwatches = [&,swatches] {
+        for (auto* old : palettes->buttons()) { palettes->removeButton(old); old->hide(); old->deleteLater(); }
+        int index = 0;
+        for (const auto& t : availableThemes()) {
+            auto* choice = new Choice(contents,t);
+            palettes->addButton(choice);
+            choice->setProperty("designId",t.id);
+            swatches->addWidget(choice,index/swatchColumns,index%swatchColumns);
+            ++index;
+        }
+    };
+    fillSwatches();
     page->addLayout(swatches);
+    auto* files = new QHBoxLayout;
+    files->setSpacing(20);
+    auto* create = new QPushButton(QStringLiteral("从当前配色新建…"));
+    create->setObjectName("createThemeFile");
+    auto* folder = new QPushButton(QStringLiteral("打开配色文件夹"));
+    folder->setObjectName("openThemeFolder");
+    for (auto* button : {create,folder}) {
+        button->setProperty("textAction",true);
+        button->setAutoDefault(false);
+        files->addWidget(button);
+    }
+    files->addStretch();
+    page->addLayout(files);
+    auto* fileNote = new QLabel;
+    fileNote->setObjectName("mutedLabel");
+    fileNote->setWordWrap(true);
+    fileNote->hide();
+    page->addWidget(fileNote);
     page->addSpacing(3);
     section(QStringLiteral("自定义"),QStringLiteral("每套布局单独记忆"));
     auto* grid = new QGridLayout;
@@ -386,8 +437,44 @@ void MainWindow::showAppearance()
         designs[layout] = defaultLayout(layout);
         preview();
     });
+    // Saving a palette file updates the open window at once.
+    const auto themePath = themeDirectory(m_database->dataDirectory());
+    QFileSystemWatcher watcher;
+    auto watch = [&] {
+        if (!QFileInfo::exists(themePath)) return;
+        watcher.addPath(themePath);
+        for (const auto& file : QDir(themePath).entryInfoList({"*.json"},QDir::Files)) watcher.addPath(file.absoluteFilePath());
+    };
+    auto say = [&](const QString& text) { fileNote->setText(text); fileNote->setVisible(!text.isEmpty()); };
+    auto reload = [&] {
+        const auto problems = loadThemeFiles();
+        fillSwatches();
+        preview();
+        watch();
+        return problems.join('\n');
+    };
+    QTimer settle;
+    settle.setSingleShot(true);
+    settle.setInterval(250);
+    connect(&settle,&QTimer::timeout,&dialog,[&] { say(reload()); });
+    connect(&watcher,&QFileSystemWatcher::fileChanged,&settle,qOverload<>(&QTimer::start));
+    connect(&watcher,&QFileSystemWatcher::directoryChanged,&settle,qOverload<>(&QTimer::start));
+    watch();
+    connect(folder,&QPushButton::clicked,&dialog,[&] {
+        QDir().mkpath(themePath);
+        watch();
+        QDesktopServices::openUrl(QUrl::fromLocalFile(themePath));
+    });
+    connect(create,&QPushButton::clicked,&dialog,[&] {
+        QString error;
+        const auto file = writeThemeTemplate(m_database->dataDirectory(),theme(),&error);
+        if (file.isEmpty()) { say(error); return; }
+        color = "file-" + QFileInfo(file).completeBaseName();
+        const auto problems = reload();
+        say(problems.isEmpty() ? QStringLiteral("已建好 %1。用任意文本编辑器修改颜色并保存，这里会立即变化。").arg(QFileInfo(file).fileName()) : problems);
+    });
     sync();
-    dialog.resize(QSize(690,602).boundedTo(screenSize));
+    dialog.resize(QSize(720,640).boundedTo(screenSize));
     if (dialog.exec()==QDialog::Accepted) {
         QSettings settings;
         settings.setValue("appearance/layout",layout);

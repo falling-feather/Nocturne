@@ -258,7 +258,7 @@ void MainWindow::showMemoryLibrary()
             item->setToolTip(4,
                 QStringLiteral("最近确认：%1\n依据文档：%2")
                     .arg(p.verifiedAt, QString::number(p.evidenceId)));
-            item->setForeground(4, p.stale ? QColor("#E5B076") : NocturneUi::theme().success);
+            item->setForeground(4, p.stale ? NocturneUi::sceneColor(NocturneUi::theme().paper.lightness() > 128 ? QColor("#8A5200") : QColor("#E5B076")) : NocturneUi::theme().success);
         }
         for (const auto& note : store.notes(libraryId))
         {

@@ -1,6 +1,9 @@
 #include "WindowChrome.h"
+#include "NocturneStyle.h"
 
 #include <QMouseEvent>
+#include <QGuiApplication>
+#include <QLibrary>
 #include <QWindow>
 
 #ifdef Q_OS_WIN
@@ -13,6 +16,14 @@ WindowDragArea::WindowDragArea(QWidget* parent, bool doubleClickMaximizes)
     , doubleClickMaximizes_(doubleClickMaximizes)
 {
     setProperty("windowDragArea", true);
+}
+
+bool WindowDragArea::event(QEvent* event)
+{
+    // Every app-owned title bar also carries the native corner and border.
+    if ((event->type() == QEvent::Show || event->type() == QEvent::StyleChange) && isVisible())
+        WindowChrome::roundCorners(window());
+    return QFrame::event(event);
 }
 
 void WindowDragArea::mousePressEvent(QMouseEvent* event)
@@ -133,4 +144,22 @@ bool WindowChrome::handleNativeHitTest(QWidget* window,
     Q_UNUSED(logicalResizeBorder)
 #endif
     return false;
+}
+
+void WindowChrome::roundCorners(QWidget* window)
+{
+#ifdef Q_OS_WIN
+    if (!window || QGuiApplication::platformName() != QStringLiteral("windows")) return;
+    using SetAttribute = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    static const auto set = reinterpret_cast<SetAttribute>(QLibrary::resolve("dwmapi", "DwmSetWindowAttribute"));
+    if (!set) return;
+    const auto handle = reinterpret_cast<HWND>(window->winId());
+    const auto& border = NocturneUi::theme().border;
+    const DWORD round = 2; // DWMWCP_ROUND
+    const COLORREF color = RGB(border.red(), border.green(), border.blue());
+    set(handle, 33, &round, sizeof round); // DWMWA_WINDOW_CORNER_PREFERENCE
+    set(handle, 34, &color, sizeof color); // DWMWA_BORDER_COLOR
+#else
+    Q_UNUSED(window)
+#endif
 }

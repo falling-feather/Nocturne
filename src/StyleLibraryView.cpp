@@ -63,7 +63,7 @@ StyleLibraryView::StyleLibraryView(Database& database, const QString& library, Q
     auto* row = new QHBoxLayout(this);
     row->setContentsMargins(0, 0, 0, 0);
     row->setSpacing(0);
-    m_navigation = new NocturneGlassPanel(false, this);
+    m_navigation = new NocturneGlassPanel(this);
     m_navigation->setObjectName("styleNavigation");
     m_navigation->setFixedWidth(280);
     auto* nav = new QVBoxLayout(m_navigation);

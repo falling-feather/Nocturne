@@ -56,7 +56,10 @@ add_library(NocturneWorkspace OBJECT
     src/MathSupport.h src/MathSupport.cpp
     src/NocturneDialogs.h src/NocturneDialogs.cpp
     src/NocturneStyle.h src/NocturneStyle.cpp
-    src/Appearance.h src/Appearance.cpp src/AppearanceUi.cpp src/Horizon.cpp
+    src/Appearance.h src/Appearance.cpp src/AppearanceUi.cpp src/ThemeFile.cpp
+    src/Sky.h src/Sky.cpp src/SkyPaint.h src/SkyPaint.cpp
+    src/HomeView.h src/HomeView.cpp src/HomeUi.cpp src/DepthRuler.h src/DepthRuler.cpp
+    src/CommandPalette.h src/CommandPalette.cpp
     src/StickyNoteWindow.h src/StickyNoteWindow.cpp
     src/WindowChrome.h src/WindowChrome.cpp
     src/CatalogUi.cpp src/StarMapView.h src/StarMapView.cpp
@@ -157,6 +160,7 @@ if(BUILD_TESTING)
     qt_add_executable(NocturneDesktopUiTest
         tests/DesktopUiSmoke.cpp
         tests/AppearanceWorkflow.cpp
+        tests/HomeWorkflow.cpp
         tests/DocumentWorkflow.cpp
         tests/WorkspaceUiWorkflow.cpp
         tests/StyleWorkspaceUi.cpp
@@ -165,7 +169,14 @@ if(BUILD_TESTING)
         tests/CatalogUiWorkflow.cpp
         tests/StarMapWorkflow.cpp
     )
-    target_link_libraries(NocturneDesktopUiTest PRIVATE NocturneWorkspace)
+    find_package(Qt6 6.5 REQUIRED COMPONENTS Test)
+    target_link_libraries(NocturneDesktopUiTest PRIVATE NocturneWorkspace Qt6::Test)
+    add_test(NAME home_workflow COMMAND NocturneDesktopUiTest --home-only "${CMAKE_CURRENT_BINARY_DIR}/home-evidence")
+    set_tests_properties(home_workflow PROPERTIES ENVIRONMENT "QT_QPA_PLATFORM=offscreen;NOCTURNE_ALLOW_TEST_PROFILE=1" TIMEOUT 60 RUN_SERIAL TRUE)
+    qt_add_executable(NocturneSkyTest tests/SkySmoke.cpp src/Sky.h src/Sky.cpp)
+    target_include_directories(NocturneSkyTest PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:${CMAKE_CURRENT_SOURCE_DIR}/src>")
+    target_link_libraries(NocturneSkyTest PRIVATE Qt6::Core)
+    add_test(NAME sky_smoke COMMAND NocturneSkyTest)
     add_test(NAME desktop_ui_smoke
              COMMAND NocturneDesktopUiTest --desktop-only "${CMAKE_CURRENT_BINARY_DIR}/ui-smoke")
     add_test(NAME workspace_ui_smoke

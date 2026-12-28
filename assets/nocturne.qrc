@@ -7,5 +7,9 @@
     <file alias="nocturne-64.png">nocturne-64.png</file>
     <file alias="nocturne-128.png">nocturne-128.png</file>
     <file alias="nocturne-256.png">nocturne-256.png</file>
+    <file alias="tick-light.png">tick-light.png</file>
+    <file alias="tick-light@2x.png">tick-light@2x.png</file>
+    <file alias="tick-dark.png">tick-dark.png</file>
+    <file alias="tick-dark@2x.png">tick-dark@2x.png</file>
   </qresource>
 </RCC>

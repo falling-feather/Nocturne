@@ -11,6 +11,7 @@ public:
     explicit WindowDragArea(QWidget* parent = nullptr, bool doubleClickMaximizes = true);
 
 protected:
+    bool event(QEvent* event) override;
     void mouseDoubleClickEvent(QMouseEvent* event) override;
     void mouseMoveEvent(QMouseEvent* event) override;
     void mousePressEvent(QMouseEvent* event) override;
@@ -29,5 +30,8 @@ bool handleNativeHitTest(QWidget* window,
                          void* message,
                          qintptr* result,
                          int logicalResizeBorder = 7);
+
+// Windows 11 的系统圆角与同色边线；旧系统和其他平台保持直角。
+void roundCorners(QWidget* window);
 
 }

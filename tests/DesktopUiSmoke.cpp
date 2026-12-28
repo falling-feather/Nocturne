@@ -51,6 +51,7 @@ bool runReviewWorkflowTests(Database&,MainWindow&,const QString&);
 bool runRuntimePerformanceTests(Database&, MainWindow&, const QString&);
 bool runLightweightWorkflow(Database&, const QString&);
 bool runAppearanceTests(Database&, const QString&);
+bool runHomeTests(Database&, const QString&);
 
 namespace {
 
@@ -249,8 +250,9 @@ int main(int argc, char* argv[])
         return 1;
     }
     const QString dataDirectory = database->dataDirectory();
-    if (app.arguments().contains("--appearance-only")) {
-        ok = runAppearanceTests(*database, outputDirectory) && ok;
+    if (app.arguments().contains("--appearance-only") || app.arguments().contains("--home-only")) {
+        ok = (app.arguments().contains("--home-only") ? runHomeTests(*database, outputDirectory)
+                                                       : runAppearanceTests(*database, outputDirectory)) && ok;
         database.reset();
         QDir(dataDirectory).removeRecursively();
         return ok ? 0 : 1;
