@@ -126,6 +126,8 @@ void DepthRuler::leaveEvent(QEvent*) { m_hover = -1; update(); }
 bool DepthRuler::eventFilter(QObject* object, QEvent* event)
 {
     const auto type = event->type();
+    // Coming back to a note should not leave the edge empty for a moment.
+    if (type == QEvent::Show) QTimer::singleShot(0, this, &DepthRuler::refresh);
     if (type == QEvent::Resize || type == QEvent::Show || type == QEvent::Hide) m_timer->start();
     return QWidget::eventFilter(object, event);
 }

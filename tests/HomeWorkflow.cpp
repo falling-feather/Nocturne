@@ -175,6 +175,7 @@ bool runHomeTests(Database& db, const QString& output)
     QTest::keyClick(home, Qt::Key_Escape);
     settle();
     check(stack->currentIndex() == 0 && !w.findChild<QToolButton*>("skyButton")->isChecked(), "Escape returns to the note");
+    check(ruler->isVisible(), "the ruler is there as soon as the note returns");
     action("homeAction");
     QTest::keyClick(home, Qt::Key_K, Qt::ControlModifier);
     settle();
