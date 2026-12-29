@@ -10,7 +10,7 @@
 
 ![新界面的夜航布局](doc/image/Nocturne-observatory-voyage.png)
 
-**工作区 · 弹窗、星图与网页资料库**　左下角舵轮打开[设置面板](doc/image/Nocturne-quick-panel.png)，直接看到备份时间和当前配色。[星图](doc/image/Nocturne-star-chart.png)把每个分组画成一个星系，可搜索、按阶段筛选。[网页资料库](doc/image/Nocturne-web-gallery.png)增加画廊与手机、平板预览宽度。尚未同步日常桌面，也不在公开下载包中。
+**本机试用 · 弹窗、星图与网页资料库**　左下角舵轮打开[设置面板](doc/image/Nocturne-quick-panel.png)，直接看到备份时间和当前配色。[星图](doc/image/Nocturne-star-chart.png)把每个分组画成一个星系，可搜索、按阶段筛选。[网页资料库](doc/image/Nocturne-web-gallery.png)增加画廊与手机、平板预览宽度。已同步本机桌面，尚未进入公开下载包。
 
 ![星图](doc/image/Nocturne-star-chart.png)
 
