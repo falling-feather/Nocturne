@@ -4,9 +4,14 @@
 #include "NocturneDialogs.h"
 #include "NocturneStyle.h"
 #include "NotebookTree.h"
+#include "QuickPanel.h"
+#include "BackupManager.h"
+#include "Sky.h"
 #include "SkyPaint.h"
 
 #include <QAction>
+#include <QDir>
+#include <QLocale>
 #include <QLineEdit>
 #include <QMenu>
 #include <QMenuBar>
@@ -104,6 +109,47 @@ void MainWindow::updateSky()
     if (centralWidget()) centralWidget()->update();
 }
 
+void MainWindow::showQuickPanel(QWidget* button, bool everything)
+{
+    using namespace NocturneUi;
+    if (!m_quickPanel) m_quickPanel = new QuickPanel(this);
+    auto named = [this](const char* name) { return findChild<QAction*>(QString::fromLatin1(name)); };
+    // The newest snapshot of either kind answers "is my work safe?" at a glance.
+    QDateTime saved;
+    static const QRegularExpression stamp("(\\d{8}-\\d{6})");
+    const QDir backups(BackupManager(m_database->dataDirectory()).backupRoot());
+    for (const auto& folder : backups.entryInfoList(QDir::Dirs | QDir::NoDotAndDotDot))
+        if (BackupManager::snapshotKind(folder)) {
+            const auto at = QDateTime::fromString(stamp.match(folder.fileName()).captured(1), "yyyyMMdd-HHmmss");
+            if (at.isValid() && (!saved.isValid() || at > saved)) saved = at;
+        }
+    const auto now = QDateTime::currentDateTime();
+    const auto days = saved.isValid() ? saved.date().daysTo(now.date()) : -1;
+    const auto when = days < 0 ? QStringLiteral("还没有备份")
+        : days == 0 ? QStringLiteral("今天 ") + saved.toString("HH:mm")
+        : days == 1 ? QStringLiteral("昨天 ") + saved.toString("HH:mm") : saved.toString(QStringLiteral("M 月 d 日"));
+    const auto phase = Sky::phaseName(Sky::moon(Sky::night(now, Sky::observer()).moment).elongation);
+    QString headline = theme().name.section(" · ", 0, 0), detail = theme().name.section(" · ", 1);
+    if (everything) {
+        headline = days < 0 ? QStringLiteral("还没有备份") : days < 3 ? QStringLiteral("资料已备份")
+            : QStringLiteral("已有 %1 天未备份").arg(days);
+        detail = days < 0 ? phase : when + QStringLiteral("　") + phase;
+    }
+    QList<QuickRow> rows;
+    if (everything) rows = {
+        {m_focusAction, Glyph::Focus, m_focusMode ? QStringLiteral("进行中，F11 退出") : QStringLiteral("F11")},
+        {named("hotkeySettingsAction"), Glyph::Key, globalHotkeyText()},
+        {named("manualBackupAction"), Glyph::Archive, m_backupThread ? QStringLiteral("正在备份") : when,
+         named("openBackupDirectoryAction"), Glyph::Folder},
+        {named("storageSpaceAction"), Glyph::Drive, QStringLiteral("占用与压缩")},
+        {named("storageSettingsAction"), Glyph::Directory, QDir::toNativeSeparators(m_database->dataDirectory())}
+    };
+    QList<QAction*> links{named("appearanceSettingsAction")};
+    if (everything) links.append(named("commandPaletteAction"));
+    m_quickPanel->setContent(headline, detail, m_themeActions, m_layoutActions, rows, links);
+    m_quickPanel->openBeside(button);
+}
+
 void MainWindow::showCommandPalette()
 {
     using namespace NocturneUi;
@@ -125,7 +171,7 @@ void MainWindow::showCommandPalette()
     };
     for (auto* action : m_appMenuBar->actions())
         if (action->menu()) collect(action->menu(), QString(action->text()).remove(mnemonic));
-    collect(m_settingsButton->menu(), QStringLiteral("设置"));
+    collect(m_settingsMenu, QStringLiteral("设置"));
 
     auto notes = [this](const QString& text) {
         QList<PaletteEntry> found;
@@ -133,7 +179,7 @@ void MainWindow::showCommandPalette()
         const int limit = text.isEmpty() ? 5 : 8;
         for (const auto& note : matches) {
             if (found.size() >= limit) break;
-            found.append({note.title.trimmed().isEmpty() ? QStringLiteral("无标题笔记") : note.title.simplified(),
+            found.append({noteLabel(note),
                           m_noteList->folderPath(note.folderId), {}, icon(Glyph::Notebook),
                           [this, id = note.id] { openNoteById(id); }});
         }

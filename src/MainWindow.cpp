@@ -307,6 +307,8 @@ void MainWindow::ensureWorkspace()
     buildWorkspaceUi();
     initializeCatalogUi();
     buildMenus();
+    // Clicking keeps the caret in the page and leaves no focus ring; Tab still visits every button.
+    for (auto* button : findChildren<QPushButton*>()) button->setFocusPolicy(Qt::TabFocus);
     applyTheme();
     connectSignals();
     updateAdaptiveLayout();
@@ -499,16 +501,16 @@ void MainWindow::buildUi()
     auto* collect = railButton(Glyph::Book, "collectButton", QStringLiteral("收舟入册 · Ctrl+Shift+B"));
     auto* memoryButton=railButton(Glyph::Memory,"memoryLibraryButton",QStringLiteral("AI 资料库 · 项目航图"));
     connect(memoryButton,&QToolButton::clicked,this,&MainWindow::showMemoryLibrary);
-    auto* stylesButton=railButton(Glyph::Image,"styleLibraryButton",QStringLiteral("前端风格库 · 网页与素材"));
+    auto* stylesButton=railButton(Glyph::Image,"styleLibraryButton",QStringLiteral("网页资料库 · 网页与素材"));
     stylesButton->setCheckable(true);
     connect(stylesButton,&QToolButton::clicked,this,&MainWindow::showStyleLibrary);
     m_railTodoButton = railButton(Glyph::Todo, "railTodoButton", QStringLiteral("显示 / 收起待办"));
     m_railTodoButton->setCheckable(true);
     railLayout->addStretch();
     m_themeButton = railButton(Glyph::Palette, "themeButton", QStringLiteral("快速切换布局与配色"));
-    m_themeButton->setPopupMode(QToolButton::InstantPopup);
+    connect(m_themeButton, &QToolButton::clicked, this, [this] { showQuickPanel(m_themeButton, false); });
     m_settingsButton = railButton(Glyph::Settings, "settingsButton", QStringLiteral("快捷设置与本地备份"));
-    m_settingsButton->setPopupMode(QToolButton::InstantPopup);
+    connect(m_settingsButton, &QToolButton::clicked, this, [this] { showQuickPanel(m_settingsButton, true); });
     row->addWidget(rail);
 
     m_workspaceStack = new QStackedWidget(content);
@@ -1117,7 +1119,6 @@ void MainWindow::buildMenus()
     m_themeGroup = new QActionGroup(this);
     m_appearanceMenu = appearanceMenu;
     rebuildThemeMenu();
-    m_themeButton->setMenu(appearanceMenu);
     auto* settingsMenu = new QMenu(this);
     settingsMenu->addMenu(appearanceMenu);
     m_focusAction = settingsMenu->addAction(QStringLiteral("专注写作"));
@@ -1133,7 +1134,7 @@ void MainWindow::buildMenus()
     auto* spaceAction = settingsMenu->addAction(QStringLiteral("存储空间…"), this, &MainWindow::showStorageSpace);
     spaceAction->setObjectName("storageSpaceAction");
     settingsMenu->addAction(QStringLiteral("资料目录与迁移…"), this, &MainWindow::showStorageSettings);
-    m_settingsButton->setMenu(settingsMenu);
+    m_settingsMenu = settingsMenu; // read by the command panel; the helm shows QuickPanel
 
     auto* fileMenu = m_appMenuBar->addMenu(QStringLiteral("文件(&F)"));
     QAction* newAction = fileMenu->addAction(QStringLiteral("新建笔记"));
@@ -1167,7 +1168,6 @@ void MainWindow::buildMenus()
     fileMenu->addSeparator();
     QAction* quitAction = fileMenu->addAction(QStringLiteral("退出夜航"));
     quitAction->setObjectName("quitApplicationAction");
-    quitAction->setShortcut(QKeySequence::Quit);
 
     auto* editMenu=m_appMenuBar->addMenu(QStringLiteral("编辑(&E)"));
     editMenu->addAction(findChild<QAction*>("findNoteAction"));editMenu->addAction(findChild<QAction*>("replaceNoteAction"));
@@ -1185,15 +1185,16 @@ void MainWindow::buildMenus()
     stickyAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+N")));
 
     auto* manageMenu = m_appMenuBar->addMenu(QStringLiteral("管理(&M)"));
+    NocturneUi::menuCaption(manageMenu, QStringLiteral("去往"));
     auto* homeAction = manageMenu->addAction(QStringLiteral("今夜 · 星空与近航"), this, &MainWindow::showHome);
     homeAction->setObjectName("homeAction");
     homeAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+H")));
     NocturneUi::setGlyph(homeAction, NocturneUi::Glyph::Moon);
-    manageMenu->addSeparator();
-    auto* stylesAction=manageMenu->addAction(QStringLiteral("前端风格库 · 网页与素材…"),this,&MainWindow::showStyleLibrary);
+    auto* stylesAction=manageMenu->addAction(QStringLiteral("网页资料库 · 网页与素材…"),this,&MainWindow::showStyleLibrary);
     stylesAction->setObjectName("styleLibraryAction");
     auto* memoryAction=manageMenu->addAction(QStringLiteral("AI 资料库 · 项目航图…"),this,&MainWindow::showMemoryLibrary);
     memoryAction->setObjectName("memoryLibraryAction");
+    NocturneUi::menuCaption(manageMenu, QStringLiteral("往来"));
     auto* aiAction=manageMenu->addAction(QStringLiteral("AI 交接与 MCP…"),this,&MainWindow::showAiHandoff);aiAction->setObjectName("aiHandoffAction");
     auto* templates=manageMenu->addAction(QStringLiteral("笔记模板…"),this,&MainWindow::showTemplates);templates->setObjectName("templatesAction");
     auto* sourceRefresh=manageMenu->addAction(QStringLiteral("刷新外部目录"),this,&MainWindow::refreshLinkedFolders);sourceRefresh->setObjectName("refreshSourcesAction");
@@ -1202,10 +1203,9 @@ void MainWindow::buildMenus()
     QAction* collectAction = manageMenu->addAction(QStringLiteral("收舟入册…"));
     collectAction->setObjectName(QStringLiteral("collectStickiesAction"));
     collectAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+B")));
-    manageMenu->addSeparator();
     QAction* hotkeyAction = manageMenu->addAction(QStringLiteral("唤笺快捷键…"));
     hotkeyAction->setObjectName(QStringLiteral("hotkeySettingsAction"));
-    manageMenu->addSeparator();
+    NocturneUi::menuCaption(manageMenu, QStringLiteral("分组"));
     QAction* newFolderAction = manageMenu->addAction(QStringLiteral("新建分组…"));
     newFolderAction->setShortcut(QKeySequence(QStringLiteral("Ctrl+Shift+G")));
     QAction* renameFolderAction = manageMenu->addAction(QStringLiteral("重命名当前分组…"));
@@ -1268,6 +1268,9 @@ void MainWindow::buildMenus()
         action->setProperty("noteWorkspaceAction", true);
     connect(renameFolderAction, &QAction::triggered, this, &MainWindow::renameSelectedFolder);
     connect(deleteFolderAction, &QAction::triggered, this, &MainWindow::deleteSelectedFolder);
+    for (auto* action : m_appMenuBar->actions())
+        if (action->menu()) NocturneUi::dressMenu(action->menu());
+    NocturneUi::dressMenu(settingsMenu);
 }
 
 void MainWindow::buildTray()
@@ -1286,6 +1289,7 @@ void MainWindow::buildTray()
     m_trayStickyAction->setObjectName(QStringLiteral("trayStickyAction"));
     m_trayMenu->addSeparator();
     QAction* quitAction = m_trayMenu->addAction(QStringLiteral("退出"));
+    NocturneUi::dressMenu(m_trayMenu);
     m_trayIcon->setContextMenu(m_trayMenu);
 
     connect(openAction, &QAction::triggered, this, &MainWindow::showMainWindow);
@@ -1626,6 +1630,7 @@ void MainWindow::connectSignals()
             : m_noteFolderCombo->currentData().toLongLong();
         renameAction->setEnabled(folderId > 0);
         deleteAction->setEnabled(folderId > 0);
+        NocturneUi::dressMenu(&menu);
         QAction* selected = menu.exec(
             m_folderManageButton->mapToGlobal(QPoint(0, m_folderManageButton->height())));
         if (selected == createAction)
@@ -2177,7 +2182,7 @@ void MainWindow::collectStickies()
     layout->addLayout(form);
 
     auto* preservationHint = new QLabel(
-        QStringLiteral("这是非破坏性操作：入册完成后，原便签仍会保留。"), &dialog);
+        QStringLiteral("入册以后，原来的便签还在。"), &dialog);
     preservationHint->setObjectName(QStringLiteral("collectHint"));
     layout->addWidget(preservationHint);
 
@@ -2391,7 +2396,7 @@ void MainWindow::showNoteContextMenu(const QPoint& position)
         menu.addAction(QStringLiteral("导入文件…"), this, &MainWindow::importDocument);
         menu.addAction(QStringLiteral("导入文件夹…"), this, &MainWindow::importFolder);
         if (id > 0) {
-            menu.addSeparator();
+            NocturneUi::menuCaption(&menu, QStringLiteral("归类与关联"));
             menu.addAction(QStringLiteral("属性与分类…"),this,[this,id]{editItemMetadata({ItemKind::Folder,id});});
             menu.addAction(QStringLiteral("关联资料…"),this,[this,id]{editItemRelations({ItemKind::Folder,id});});
             menu.addAction(MemoryLibraryStore(*m_database).forFolder(id)?QStringLiteral("管理 AI 记忆组…"):QStringLiteral("设为 AI 记忆组…"),this,[this,id]{QString error;auto value=MemoryLibraryStore(*m_database).registerFolder(id,&error);if(!value){setStatusMessage(error,true);return;}QSettings().setValue("ai/lastMemoryLibrary",value->id);showMemoryLibrary();});
@@ -2404,10 +2409,12 @@ void MainWindow::showNoteContextMenu(const QPoint& position)
                 menu.addAction(configured ? QStringLiteral("取消此刷新目录设置") : QStringLiteral("设置为刷新目录…"),
                     this, &MainWindow::configureSelectedRefreshRoot);
             }
+            NocturneUi::menuCaption(&menu, QStringLiteral("整理"));
             menu.addAction(QStringLiteral("重命名目录…"), this, &MainWindow::renameSelectedFolder);
             menu.addAction(QStringLiteral("移动目录…"), this, &MainWindow::moveSelectedFolder);
             menu.addAction(QStringLiteral("删除目录（笔记保留）…"), this, &MainWindow::deleteSelectedFolder);
         }
+        NocturneUi::dressMenu(&menu);
         menu.exec(m_noteList->viewport()->mapToGlobal(position));
         return;
     }
@@ -2426,6 +2433,7 @@ void MainWindow::showNoteContextMenu(const QPoint& position)
     menu.addAction(pinned?QStringLiteral("取消置顶"):QStringLiteral("置顶笔记"),this,[this,noteId,pinned]{QString error;if(!WorkspaceStore(*m_database).setPinned(noteId,!pinned,&error))setStatusMessage(error,true);else refreshNotes(m_currentNoteId);});
     menu.addAction(QStringLiteral("航迹 · 修改记录…"),this,&MainWindow::showHistory);
     QAction* deleteAction = menu.addAction(QStringLiteral("移到回收站"));
+    NocturneUi::dressMenu(&menu);
     QAction* selected = menu.exec(m_noteList->viewport()->mapToGlobal(position));
     if (openStickyAction && selected == openStickyAction)
         openSticky(item->data(Qt::UserRole).toLongLong());
@@ -3561,6 +3569,7 @@ void MainWindow::showTodoContextMenu(const QPoint& position)
     auto* remove = menu.addAction(QStringLiteral("删除这条待办"));
     remove->setObjectName(QStringLiteral("todoDeleteAction"));
     remove->setToolTip(QStringLiteral("仅删除待办，保留笔记正文"));
+    NocturneUi::dressMenu(&menu);
     const auto* chosen = menu.exec(m_todoList->viewport()->mapToGlobal(position));
     if (chosen == details) showTodoDetails(id);
     else if (chosen == remove) deleteSingleTodo(id);

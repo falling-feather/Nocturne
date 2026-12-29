@@ -2,8 +2,10 @@
 #include "AiExchange.h"
 #include "NocturneDialogs.h"
 #include "NocturneStyle.h"
+#include "StarMapView.h"
 #include "StylePreview.h"
 #include <QApplication>
+#include <QButtonGroup>
 #include <QCheckBox>
 #include <QClipboard>
 #include <QComboBox>
@@ -17,6 +19,8 @@
 #include <QLabel>
 #include <QLineEdit>
 #include <QListWidget>
+#include <QPainter>
+#include <QPainterPath>
 #include <QPlainTextEdit>
 #include <QPushButton>
 #include <QResizeEvent>
@@ -25,6 +29,7 @@
 #include <QSignalBlocker>
 #include <QSplitter>
 #include <QStackedWidget>
+#include <QStyledItemDelegate>
 #include <QTabWidget>
 #include <QToolButton>
 #include <QTimer>
@@ -40,11 +45,36 @@ public:
         clear();
         fit();
     }
+    void setCaption(const QString& text)
+    {
+        m_caption = text;
+        update();
+    }
 protected:
     void resizeEvent(QResizeEvent* event) override
     {
         QLabel::resizeEvent(event);
         fit();
+    }
+    void paintEvent(QPaintEvent* event) override
+    {
+        QLabel::paintEvent(event);
+        if (m_caption.isEmpty()) return;
+        const auto& t = NocturneUi::theme();
+        QPainter p(this);
+        p.setRenderHint(QPainter::Antialiasing);
+        if (!m_original.isNull()) {
+            QColor veil = t.paper;
+            veil.setAlpha(150);
+            p.fillRect(rect(), veil);
+        }
+        p.setPen(Qt::NoPen);
+        const QFontMetrics metrics(font());
+        const auto lines = metrics.boundingRect(rect().adjusted(40, 0, -40, 0), Qt::AlignCenter | Qt::TextWordWrap, m_caption);
+        p.setBrush(t.panel);
+        p.drawRoundedRect(lines.adjusted(-22, -14, 22, 14), 12, 12);
+        p.setPen(t.text);
+        p.drawText(lines.adjusted(-2, -2, 2, 2), Qt::AlignCenter | Qt::TextWordWrap, m_caption);
     }
 private:
     void fit()
@@ -53,7 +83,133 @@ private:
             setPixmap(m_original.scaled(size(), Qt::KeepAspectRatio, Qt::SmoothTransformation));
     }
     QPixmap m_original;
+    QString m_caption;
 };
+
+namespace {
+enum ProjectRole { StageRole = Qt::UserRole + 1, StaleRole, DescriptionRole, PictureRole };
+constexpr QSize SmallPicture(84, 54), LargePicture(288, 180);
+
+QColor stageTone(int stage)
+{
+    // The same hues as the star map, so one colour means one state everywhere.
+    return workStageColor(stage == int(FrontendStage::Ready) ? WorkStage::Completed
+        : stage == int(FrontendStage::InProgress) ? WorkStage::InProgress : WorkStage::Idea);
+}
+
+// One entry of the collection: its page, its name, how far along it is.
+class ProjectDelegate final : public QStyledItemDelegate
+{
+public:
+    ProjectDelegate(bool large, QObject* parent) : QStyledItemDelegate(parent), m_large(large) {}
+    QSize sizeHint(const QStyleOptionViewItem&, const QModelIndex&) const override
+    {
+        return m_large ? QSize(LargePicture.width() + 26, LargePicture.height() + 84) : QSize(180, 72);
+    }
+    void paint(QPainter* p, const QStyleOptionViewItem& option, const QModelIndex& index) const override
+    {
+        using namespace NocturneUi;
+        const auto& t = theme();
+        const bool selected = option.state.testFlag(QStyle::State_Selected);
+        const bool hovered = option.state.testFlag(QStyle::State_MouseOver);
+        p->save();
+        p->setRenderHints(QPainter::Antialiasing | QPainter::SmoothPixmapTransform);
+        const QRect box = m_large ? option.rect.adjusted(6, 6, -6, -6) : option.rect.adjusted(0, 2, -2, -2);
+        if (hovered || (selected && !m_large)) {
+            p->setPen(Qt::NoPen);
+            p->setBrush(selected && !m_large ? t.selected : t.hover);
+            p->drawRoundedRect(box, 10, 10);
+        }
+        const QSize size = m_large ? LargePicture : SmallPicture;
+        const QRect picture(box.left() + 7, m_large ? box.top() + 7 : box.center().y() - size.height() / 2, size.width(), size.height());
+        QPainterPath frame;
+        frame.addRoundedRect(picture, m_large ? 8 : 6, m_large ? 8 : 6);
+        p->fillPath(frame, t.rail);
+        const auto image = index.data(PictureRole).value<QPixmap>();
+        if (!image.isNull()) {
+            p->setClipPath(frame);
+            p->drawPixmap(picture, image);
+            p->setClipping(false);
+        } else {
+            const int side = m_large ? 34 : 20;
+            icon(Glyph::Image, t.border.lighter(130)).paint(p, QRect(picture.center() - QPoint(side / 2, side / 2), QSize(side, side)));
+        }
+        p->setBrush(Qt::NoBrush);
+        p->setPen(QPen(selected ? t.muted : t.border, 1));
+        p->drawPath(frame);
+
+        const int left = m_large ? picture.left() + 2 : picture.right() + 13;
+        const int right = box.right() - 8;
+        int y = m_large ? picture.bottom() + 10 : box.center().y() - 21;
+        QFont font(sansFamily());
+        font.setPixelSize(m_large ? 15 : 14);
+        font.setWeight(QFont::Medium);
+        p->setFont(font);
+        p->setPen(selected || m_large ? t.heading : t.text);
+        p->drawText(QRect(left, y, right - left, 22), Qt::AlignVCenter,
+                    p->fontMetrics().elidedText(index.data().toString(), Qt::ElideRight, right - left));
+        y += 23;
+        p->setPen(Qt::NoPen);
+        p->setBrush(stageTone(index.data(StageRole).toInt()));
+        p->drawEllipse(QPointF(left + 4, y + 10), 3.2, 3.2);
+        font.setPixelSize(12);
+        font.setWeight(QFont::Normal);
+        p->setFont(font);
+        p->setPen(t.muted);
+        QString state = frontendStageName(FrontendStage(index.data(StageRole).toInt()));
+        if (index.data(StaleRole).toBool()) state += QStringLiteral("，待复核");
+        if (const auto text = index.data(DescriptionRole).toString(); m_large && !text.isEmpty()) state += QStringLiteral("　") + text;
+        p->drawText(QRect(left + 14, y, right - left - 14, 20), Qt::AlignVCenter,
+                    p->fontMetrics().elidedText(state, Qt::ElideRight, right - left - 14));
+        if (option.state.testFlag(QStyle::State_HasFocus) && selected && m_large) {
+            p->setBrush(Qt::NoBrush);
+            p->setPen(QPen(t.accent, 1.2));
+            p->drawRoundedRect(QRectF(box).adjusted(.5, .5, -.5, -.5), 10, 10);
+        }
+        p->restore();
+    }
+private:
+    bool m_large;
+};
+
+QLabel* emptyPicture(QWidget* parent)
+{
+    // Three overlapping pages, the way a drawer of references looks when it opens.
+    auto* label = new QLabel(parent);
+    label->setObjectName("styleEmptyPicture");
+    label->setAlignment(Qt::AlignCenter);
+    return label;
+}
+
+QPixmap drawEmptyPicture(qreal scale)
+{
+    using namespace NocturneUi;
+    const auto& t = theme();
+    QPixmap image(QSize(280, 150) * scale);
+    image.setDevicePixelRatio(scale);
+    image.fill(Qt::transparent);
+    QPainter p(&image);
+    p.setRenderHint(QPainter::Antialiasing);
+    const QList<QPair<QPointF, double>> sheets{{{84, 84}, -9}, {{196, 84}, 8}, {{140, 76}, 0}};
+    for (int i = 0; i < sheets.size(); ++i) {
+        p.save();
+        p.translate(sheets[i].first);
+        p.rotate(sheets[i].second);
+        p.setPen(QPen(t.border, 1));
+        p.setBrush(i == 2 ? t.panel : t.rail);
+        p.drawRoundedRect(QRectF(-66, -44, 132, 88), 7, 7);
+        p.setPen(Qt::NoPen);
+        for (int k = 0; k < 3; ++k) { p.setBrush(t.muted); p.drawEllipse(QPointF(-57 + k * 7, -36), 1.6, 1.6); }
+        p.setBrush(i == 2 ? t.glow : t.selected);
+        p.drawRoundedRect(QRectF(-58, -26, i == 1 ? 50 : 116, 32), 3, 3);
+        p.setBrush(t.border);
+        for (int k = 0; k < 3; ++k) p.drawRoundedRect(QRectF(-58 + k * 40, 14, 34, 20), 3, 3);
+        if (i == 2) { p.setBrush(t.accent); p.drawEllipse(QPointF(38, -12), 4, 4); }
+        p.restore();
+    }
+    return image;
+}
+}
 
 StyleLibraryView::StyleLibraryView(Database& database, const QString& library, QWidget* parent)
     : QWidget(parent), m_store(database), m_library(library), m_dataDirectory(database.dataDirectory())
@@ -67,14 +223,11 @@ StyleLibraryView::StyleLibraryView(Database& database, const QString& library, Q
     m_navigation->setObjectName("styleNavigation");
     m_navigation->setFixedWidth(280);
     auto* nav = new QVBoxLayout(m_navigation);
-    nav->setContentsMargins(16, 20, 16, 20);
-    nav->setSpacing(14);
-    auto* back = new QPushButton(QStringLiteral("返回笔记"), m_navigation);
-    back->setObjectName("returnToNotesButton");
-    setGlyph(back, Glyph::ArrowLeft);
-    nav->addWidget(back);
-    connect(back, &QPushButton::clicked, this, &StyleLibraryView::notesRequested);
+    nav->setContentsMargins(14, 16, 14, 14);
+    nav->setSpacing(9);
     auto* caption = new QHBoxLayout;
+    caption->setContentsMargins(5, 0, 0, 3);
+    caption->setSpacing(6);
     auto* label = new QLabel(QStringLiteral("网页资料库"));
     label->setObjectName("sectionCaption");
     caption->addWidget(label);
@@ -82,18 +235,19 @@ StyleLibraryView::StyleLibraryView(Database& database, const QString& library, Q
     m_count->setObjectName("libraryCount");
     caption->addWidget(m_count);
     caption->addStretch();
-    nav->addLayout(caption);
-    auto* add = new QPushButton(QStringLiteral("  对接项目目录"));
+    auto* add = new QPushButton;
     add->setObjectName("addStyleProject");
-    add->setProperty("primaryAction", true);
     add->setProperty("iconTone", QStringLiteral("primary"));
-    add->setMinimumHeight(40);
+    add->setFixedSize(34, 32);
+    add->setToolTip(QStringLiteral("对接项目目录"));
+    add->setAccessibleName(add->toolTip());
     setGlyph(add, Glyph::Plus);
-    nav->addWidget(add);
+    caption->addWidget(add);
+    nav->addLayout(caption);
     connect(add, &QPushButton::clicked, this, &StyleLibraryView::addProject);
     m_search = new QLineEdit;
     m_search->setObjectName("styleProjectSearch");
-    m_search->setPlaceholderText(QStringLiteral("搜索项目与说明…"));
+    m_search->setPlaceholderText(QStringLiteral("搜索项目与说明"));
     m_search->setAccessibleName(QStringLiteral("搜索网页项目"));
     m_search->addAction(icon(Glyph::Search), QLineEdit::LeadingPosition);
     m_search->setClearButtonEnabled(true);
@@ -108,20 +262,34 @@ StyleLibraryView::StyleLibraryView(Database& database, const QString& library, Q
     filterRow->addWidget(m_filter, 1);
     auto* refresh = new QToolButton;
     refresh->setObjectName("refreshStyleProjects");
-    refresh->setText(QStringLiteral("刷新"));
+    refresh->setToolTip(QStringLiteral("重新读取项目"));
+    refresh->setAccessibleName(refresh->toolTip());
+    refresh->setFixedSize(32, 32);
+    setGlyph(refresh, Glyph::Refresh);
     filterRow->addWidget(refresh);
+    m_galleryButton = new QToolButton;
+    m_galleryButton->setObjectName("styleGalleryButton");
+    m_galleryButton->setToolTip(QStringLiteral("画廊，把所有项目铺开看"));
+    m_galleryButton->setAccessibleName(QStringLiteral("画廊"));
+    m_galleryButton->setCheckable(true);
+    m_galleryButton->setFixedSize(32, 32);
+    setGlyph(m_galleryButton, Glyph::Template);
+    filterRow->addWidget(m_galleryButton);
+    connect(m_galleryButton, &QToolButton::toggled, this, &StyleLibraryView::showGallery);
     nav->addLayout(filterRow);
     m_projects = new QListWidget;
     m_projects->setObjectName("styleProjects");
     m_projects->setAccessibleName(QStringLiteral("网页资料库项目列表"));
-    m_projects->setWordWrap(true);
+    m_projects->setItemDelegate(new ProjectDelegate(false, m_projects));
+    m_projects->setMouseTracking(true);
     m_projects->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
     m_projects->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
     nav->addWidget(m_projects, 1);
-    auto* note = new QLabel(QStringLiteral("源文件保留原位\n按项目收藏界面、网页与素材。"));
-    note->setWordWrap(true);
-    note->setObjectName("mutedLabel");
-    nav->addWidget(note);
+    auto* back = new QPushButton(QStringLiteral("返回笔记"), m_navigation);
+    back->setObjectName("returnToNotesButton");
+    setGlyph(back, Glyph::ArrowLeft);
+    nav->addWidget(back);
+    connect(back, &QPushButton::clicked, this, &StyleLibraryView::notesRequested);
     row->addWidget(m_navigation);
 
     auto* body = new NocturnePaperPanel(this);
@@ -132,32 +300,90 @@ StyleLibraryView::StyleLibraryView(Database& database, const QString& library, Q
     auto* header = new QFrame;
     header->setObjectName("styleWorkspaceHeader");
     auto* headerRow = new QHBoxLayout(header);
-    headerRow->setContentsMargins(22, 12, 22, 12);
+    headerRow->setContentsMargins(24, 14, 18, 12);
+    headerRow->setSpacing(10);
+    auto* names = new QVBoxLayout;
+    names->setSpacing(1);
     m_heading = new QLabel(QStringLiteral("网页资料库"));
     m_heading->setObjectName("styleWorkspaceHeading");
+    m_heading->setTextFormat(Qt::PlainText);
     m_heading->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
-    headerRow->addWidget(m_heading, 1);
+    names->addWidget(m_heading);
+    m_location = new QLabel;
+    m_location->setObjectName("styleProjectLocation");
+    m_location->setTextFormat(Qt::PlainText);
+    m_location->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    names->addWidget(m_location);
+    headerRow->addLayout(names, 1);
     m_stageLabel = new QLabel;
     m_stageLabel->setObjectName("styleStageBadge");
-    headerRow->addWidget(m_stageLabel);
+    m_stageLabel->setSizePolicy(QSizePolicy::Fixed, QSizePolicy::Fixed);
+    headerRow->addWidget(m_stageLabel, 0, Qt::AlignVCenter);
+    m_confirm = new QPushButton(QStringLiteral("确认当前版本"));
+    m_confirm->setObjectName("confirmStyleProject");
+    m_confirm->setToolTip(QStringLiteral("源文件在上次确认后有改动。看过没问题，就把现在的样子记为已完善。"));
+    m_confirm->hide();
+    headerRow->addWidget(m_confirm);
+    connect(m_confirm, &QPushButton::clicked, this, &StyleLibraryView::saveProject);
     m_shared = new QCheckBox(QStringLiteral("Codex 共享"));
     m_shared->setObjectName("styleLibraryShared");
     m_shared->setToolTip(QStringLiteral("读取此库，并按你的指令登记项目与素材；保留源文件，与文档资料库分别授权"));
     headerRow->addWidget(m_shared);
     auto* config = new QToolButton;
-    config->setText(QStringLiteral("MCP 配置"));
+    config->setObjectName("copyStyleConfiguration");
+    config->setToolTip(QStringLiteral("复制 MCP 配置"));
+    config->setAccessibleName(config->toolTip());
+    config->setFixedSize(34, 34);
+    setGlyph(config, Glyph::Link);
     headerRow->addWidget(config);
     connect(config, &QToolButton::clicked, this, &StyleLibraryView::copyConfiguration);
     layout->addWidget(header);
     m_content = new QStackedWidget;
-    m_empty = new QLabel(QStringLiteral("让喜欢的界面，有处可寻。\n\n从左侧对接一个项目目录，收藏网页与素材。"));
+    auto* emptyPage = new QWidget;
+    auto* emptyLayout = new QVBoxLayout(emptyPage);
+    emptyLayout->setSpacing(14);
+    emptyLayout->addStretch(2);
+    emptyLayout->addWidget(emptyPicture(emptyPage));
+    m_empty = new QLabel(QStringLiteral("让喜欢的界面，有处可寻"));
     m_empty->setObjectName("styleLibraryEmpty");
     m_empty->setAlignment(Qt::AlignCenter);
-    m_empty->setWordWrap(true);
-    m_content->addWidget(m_empty);
+    emptyLayout->addWidget(m_empty);
+    auto* emptyHint = new QLabel(QStringLiteral("对接一个网页项目或素材目录，在这里直接预览。源文件留在原处，不会改动。"));
+    emptyHint->setObjectName("mutedLabel");
+    emptyHint->setAlignment(Qt::AlignCenter);
+    emptyHint->setWordWrap(true);
+    emptyLayout->addWidget(emptyHint);
+    auto* emptyAdd = new QPushButton(QStringLiteral("对接项目目录"));
+    emptyAdd->setObjectName("addFirstStyleProject");
+    emptyAdd->setProperty("primaryAction", true);
+    emptyLayout->addWidget(emptyAdd, 0, Qt::AlignHCenter);
+    emptyLayout->addStretch(3);
+    connect(emptyAdd, &QPushButton::clicked, this, &StyleLibraryView::addProject);
+    m_content->addWidget(emptyPage);
     m_tabs = new QTabWidget;
     m_tabs->setObjectName("styleTabs");
     m_content->addWidget(m_tabs);
+    m_gallery = new QListWidget;
+    m_gallery->setObjectName("styleGallery");
+    m_gallery->setAccessibleName(QStringLiteral("全部网页项目的画廊"));
+    m_gallery->setViewMode(QListView::IconMode);
+    m_gallery->setResizeMode(QListView::Adjust);
+    m_gallery->setMovement(QListView::Static);
+    m_gallery->setSpacing(6);
+    m_gallery->setUniformItemSizes(true);
+    m_gallery->setMouseTracking(true);
+    m_gallery->setVerticalScrollMode(QAbstractItemView::ScrollPerPixel);
+    m_gallery->setItemDelegate(new ProjectDelegate(true, m_gallery));
+    m_content->addWidget(m_gallery);
+    auto enter = [this](QListWidgetItem* item) {
+        const auto id = item->data(Qt::UserRole).toString();
+        m_galleryButton->setChecked(false);
+        selectProject(id);
+    };
+    connect(m_gallery, &QListWidget::itemClicked, this, enter);
+    connect(m_gallery, &QListWidget::itemActivated, this, [this, enter](QListWidgetItem* item) {
+        if (m_galleryButton->isChecked()) enter(item);
+    });
     layout->addWidget(m_content, 1);
     row->addWidget(body, 1);
 
@@ -165,29 +391,74 @@ StyleLibraryView::StyleLibraryView(Database& database, const QString& library, Q
     auto* pageLayout = new QVBoxLayout(page);
     pageLayout->setContentsMargins(18, 14, 18, 14);
     auto* previewRow = new QHBoxLayout;
+    previewRow->setSpacing(4);
     m_play = new QPushButton(QStringLiteral("重新加载"));
     m_play->setObjectName("startStylePreview");
     previewRow->addWidget(m_play);
-    auto* stop = new QPushButton(QStringLiteral("停止预览"));
+    m_play->setProperty("textAction", true);
+    setGlyph(m_play, Glyph::Refresh);
+    auto* stop = new QPushButton(QStringLiteral("停止"));
+    stop->setToolTip(QStringLiteral("停止预览并回收浏览器占用的内存"));
+    stop->setProperty("textAction", true);
+    setGlyph(stop, Glyph::Stop);
     stop->setObjectName("stopStylePreview");
     previewRow->addWidget(stop);
     auto* snapshot = new QPushButton(QStringLiteral("更新缩略图"));
     snapshot->setObjectName("captureStylePreview");
+    snapshot->setToolTip(QStringLiteral("用当前画面替换列表和画廊里的缩略图"));
+    snapshot->setProperty("textAction", true);
+    setGlyph(snapshot, Glyph::Camera);
     previewRow->addWidget(snapshot);
-    previewRow->addStretch();
-    pageLayout->addLayout(previewRow);
     m_previewStatus = new QLabel;
     m_previewStatus->setObjectName("stylePreviewStatus");
-    m_previewStatus->setWordWrap(true);
-    pageLayout->addWidget(m_previewStatus);
+    m_previewStatus->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Preferred);
+    previewRow->addSpacing(8);
+    previewRow->addWidget(m_previewStatus, 1);
+    auto* widths = new QButtonGroup(this);
+    for (const auto& [glyph, width, name] : { std::tuple(Glyph::Desktop, 0, QStringLiteral("铺满")),
+             std::tuple(Glyph::Tablet, 768, QStringLiteral("平板宽度 768")), std::tuple(Glyph::Phone, 390, QStringLiteral("手机宽度 390")) }) {
+        auto* button = new QToolButton;
+        button->setObjectName(QStringLiteral("previewWidth_%1").arg(width));
+        button->setToolTip(name);
+        button->setAccessibleName(name);
+        button->setCheckable(true);
+        button->setChecked(!width);
+        button->setFixedSize(32, 32);
+        setGlyph(button, glyph);
+        widths->addButton(button);
+        previewRow->addWidget(button);
+        connect(button, &QToolButton::clicked, this, [this, w = width] { setPreviewWidth(w); });
+    }
+    previewRow->addSpacing(6);
+    auto* outside = new QToolButton;
+    outside->setObjectName("openStyleEntry");
+    outside->setToolTip(QStringLiteral("用系统浏览器打开"));
+    outside->setAccessibleName(outside->toolTip());
+    outside->setFixedSize(32, 32);
+    setGlyph(outside, Glyph::Export);
+    previewRow->addWidget(outside);
+    connect(outside, &QToolButton::clicked, this, [this] {
+        if (!m_current || m_current->entry.isEmpty()) return;
+        const auto file = StyleLibraryStore::resolve(m_current->root, m_current->entry);
+        if (!file.isEmpty()) QDesktopServices::openUrl(QUrl::fromLocalFile(file));
+    });
+    pageLayout->addLayout(previewRow);
     m_previewStack = new QStackedWidget;
-    auto* placeholder = new QLabel(QStringLiteral("网页预览已暂停\n\n点击“重新加载”继续查看。"));
-    placeholder->setObjectName("stylePreviewPlaceholder");
-    placeholder->setWordWrap(true);
-    placeholder->setAlignment(Qt::AlignCenter);
-    m_previewStack->addWidget(placeholder);
+    m_poster = new StylePoster;
+    m_poster->setObjectName("stylePreviewPlaceholder");
+    m_poster->setSizePolicy(QSizePolicy::Ignored, QSizePolicy::Ignored);
+    m_poster->setAlignment(Qt::AlignCenter);
+    m_previewStack->addWidget(m_poster);
+    m_webFrame = new QWidget;
+    m_webFrame->setObjectName("stylePreviewFrame");
+    auto* frameLayout = new QHBoxLayout(m_webFrame);
+    frameLayout->setContentsMargins(0, 0, 0, 0);
     m_web = new StylePreview;
-    m_previewStack->addWidget(m_web);
+    // Side springs only take what the chosen width leaves over.
+    frameLayout->addStretch(1);
+    frameLayout->addWidget(m_web, 1000);
+    frameLayout->addStretch(1);
+    m_previewStack->addWidget(m_webFrame);
     pageLayout->addWidget(m_previewStack, 1);
     m_tabs->addTab(page, QStringLiteral("网页预览"));
     connect(m_play, &QPushButton::clicked, this, [this] {
@@ -198,30 +469,37 @@ StyleLibraryView::StyleLibraryView(Database& database, const QString& library, Q
     connect(stop, &QPushButton::clicked, this, [this] {
         m_paused = true;
         suspendPreview();
-        m_previewStatus->setText(QStringLiteral("预览已停止，浏览器资源将回收。"));
+        m_previewStatus->setText(QStringLiteral("预览已停止"));
+        showPoster(QStringLiteral("这是上次的画面。点“重新加载”继续浏览。"));
     });
     connect(snapshot, &QPushButton::clicked, m_web, &StylePreview::capture);
     connect(m_web, &StylePreview::loaded, this, [this] {
-        m_previewStatus->setText(QStringLiteral("本地网页已就绪 · 仅加载项目目录内的资源"));
+        m_previewStatus->setText(QStringLiteral("已就绪，只加载项目目录内的资源"));
     });
     connect(m_web, &StylePreview::failed, this, [this](const QString& error) {
         m_previewStatus->setText(error);
+        m_previewStatus->setToolTip(error);
         m_previewStack->setCurrentIndex(0);
+        showPoster(error);
         m_previewProject.clear();
     });
     connect(m_web, &StylePreview::snapshotSaved, this, [this](const QString&) {
-        m_previewStatus->setText(QStringLiteral("网页缩略图已更新。"));
+        m_previewStatus->setText(QStringLiteral("缩略图已更新"));
+        refreshThumbnails();
     });
 
     auto* assetPage = new QWidget;
     auto* assetLayout = new QVBoxLayout(assetPage);
     assetLayout->setContentsMargins(18, 14, 18, 14);
     auto* assetRow = new QHBoxLayout;
-    auto* addImage = new QPushButton(QStringLiteral("＋ 登记图片素材"));
+    auto* addImage = new QPushButton(QStringLiteral("登记图片素材"));
     addImage->setObjectName("addStyleAsset");
+    setGlyph(addImage, Glyph::Plus);
     assetRow->addWidget(addImage);
     auto* removeImage = new QPushButton(QStringLiteral("移除素材关联"));
     removeImage->setObjectName("removeStyleAsset");
+    removeImage->setProperty("textAction", true);
+    setGlyph(removeImage, Glyph::Close);
     assetRow->addWidget(removeImage);
     assetRow->addStretch();
     assetLayout->addLayout(assetRow);
@@ -258,7 +536,7 @@ StyleLibraryView::StyleLibraryView(Database& database, const QString& library, Q
         if (!m_assets->currentItem()) return;
         QString error;
         if (!m_store.removeAsset(m_library, m_assets->currentItem()->data(Qt::UserRole).toString(), &error))
-            m_message->setText(error);
+            say(error);
         refreshAssets();
     });
     connect(m_assets, &QListWidget::currentRowChanged, this, &StyleLibraryView::showAsset);
@@ -280,6 +558,7 @@ StyleLibraryView::StyleLibraryView(Database& database, const QString& library, Q
     auto* overview = new QWidget;
     overview->setObjectName("styleOverview");
     auto* info = new QVBoxLayout(overview);
+    overview->setMaximumWidth(860);
     info->setContentsMargins(28, 24, 28, 24);
     info->setSpacing(18);
     m_status = new QLabel;
@@ -332,26 +611,32 @@ StyleLibraryView::StyleLibraryView(Database& database, const QString& library, Q
     auto* fileRow = new QHBoxLayout;
     auto* folder = new QPushButton(QStringLiteral("打开文件夹"));
     folder->setObjectName("openStyleProjectFolder");
+    setGlyph(folder, Glyph::Folder);
     fileRow->addWidget(folder);
     auto* copyPath = new QPushButton(QStringLiteral("复制完整路径"));
     copyPath->setObjectName("copyStyleProjectPath");
+    setGlyph(copyPath, Glyph::Copy);
     fileRow->addWidget(copyPath);
     connect(copyPath,&QPushButton::clicked,this,[this] {
         if (!m_current) return;
         QApplication::clipboard()->setText(QDir::toNativeSeparators(m_current->root));
-        m_message->setText(QStringLiteral("已复制当前文件夹的完整路径。"));
+        say(QStringLiteral("已复制当前文件夹的完整路径。"));
     });
     m_preserve = new QPushButton(QStringLiteral("保存副本到夜航…"));
     m_preserve->setObjectName("preserveStyleProject");
+    setGlyph(m_preserve, Glyph::Archive);
     fileRow->addWidget(m_preserve);
     connect(m_preserve, &QPushButton::clicked, this, &StyleLibraryView::preserveProject);
     auto* remove = new QPushButton(QStringLiteral("移除关联"));
     remove->setObjectName("removeStyleProject");
+    remove->setProperty("textAction", true);
+    setGlyph(remove, Glyph::Trash);
     fileRow->addWidget(remove);
     fileRow->addStretch();
     info->addLayout(fileRow);
     info->addStretch();
     scroll->setWidget(overview);
+    scroll->setAlignment(Qt::AlignHCenter | Qt::AlignTop);
     m_tabs->addTab(scroll, QStringLiteral("项目信息"));
     connect(m_save, &QPushButton::clicked, this, &StyleLibraryView::saveProject);
     connect(m_discard, &QPushButton::clicked, this, [this] {
@@ -383,7 +668,8 @@ StyleLibraryView::StyleLibraryView(Database& database, const QString& library, Q
     m_message = new QLabel;
     m_message->setObjectName("styleLibraryMessage");
     m_message->setWordWrap(true);
-    m_message->setContentsMargins(22, 8, 22, 8);
+    m_message->setContentsMargins(24, 8, 22, 10);
+    m_message->hide();
     layout->addWidget(m_message);
 
     connect(m_projects, &QListWidget::currentItemChanged, this, [this](QListWidgetItem* item) {
@@ -399,7 +685,7 @@ StyleLibraryView::StyleLibraryView(Database& database, const QString& library, Q
         if (!m_store.setEnabled(m_library, on, &error)) {
             const QSignalBlocker blocker(m_shared);
             m_shared->setChecked(!on);
-            m_message->setText(error);
+            say(error);
         }
     });
     connect(m_tabs, &QTabWidget::currentChanged, this, [this](int index) {
@@ -411,6 +697,8 @@ StyleLibraryView::StyleLibraryView(Database& database, const QString& library, Q
         if (index == Assets) showAsset();
         else m_assetImage->setImage({});
     });
+    // A mouse click should not leave a focus ring behind; Tab still reaches every button.
+    for (auto* button : findChildren<QPushButton*>()) button->setFocusPolicy(Qt::TabFocus);
     m_updates = new QTimer(this);
     m_updates->setInterval(1000);
     connect(m_updates, &QTimer::timeout, this, &StyleLibraryView::refreshExternalChanges);
@@ -423,6 +711,92 @@ StyleLibraryView::~StyleLibraryView()
     m_web->stop();
 }
 
+void StyleLibraryView::say(const QString& message)
+{
+    m_message->setText(message);
+    m_message->setVisible(!message.isEmpty());
+}
+
+void StyleLibraryView::refreshHeader()
+{
+    const bool gallery = m_content->currentWidget() == m_gallery;
+    const bool project = m_current && !gallery;
+    m_heading->setText(gallery ? QStringLiteral("画廊") : m_current ? m_current->name : QStringLiteral("网页资料库"));
+    m_heading->setToolTip(m_heading->text());
+    m_location->setText(gallery ? QStringLiteral("点一张，进入它的网页") : m_current ? locationLabel(*m_current) : QString());
+    m_location->setToolTip(m_location->text());
+    m_location->setVisible(!m_location->text().isEmpty());
+    m_stageLabel->setVisible(project);
+    m_confirm->setVisible(project && m_current->stale);
+    if (project)
+        m_stageLabel->setText(QStringLiteral("<span style='color:%1'>●</span>&nbsp; %2")
+            .arg(stageTone(int(m_current->stage)).name(), frontendStageName(m_current->stage)
+                + (m_current->stale ? QStringLiteral("，待复核") : QString())));
+}
+
+void StyleLibraryView::showGallery(bool on)
+{
+    if (on) {
+        suspendPreview();
+        m_content->setCurrentWidget(m_gallery);
+        refreshThumbnails();
+        m_gallery->setFocus();
+    } else {
+        for (int i = 0; i < m_gallery->count(); ++i) m_gallery->item(i)->setData(PictureRole, {});
+        m_content->setCurrentIndex(m_current ? 1 : 0);
+        m_paused = false;
+        startPreview();
+    }
+    refreshHeader();
+}
+
+QPixmap StyleLibraryView::thumbnail(const StyleProject& project, const QSize& size) const
+{
+    auto file = m_store.previewPath(m_library, project.id);
+    if (!QFile::exists(file)) {
+        file.clear();
+        // Material collections have no page to photograph; their first picture stands in.
+        for (const auto& asset : m_store.assets(m_library, project.id))
+            if (asset.kind != "source") { file = StyleLibraryStore::resolve(project.root, asset.path); break; }
+    }
+    if (file.isEmpty()) return {};
+    QImageReader reader(file);
+    const qreal scale = devicePixelRatioF();
+    const QSize target = size * scale;
+    if (reader.size().isValid()) reader.setScaledSize(reader.size().scaled(target, Qt::KeepAspectRatioByExpanding));
+    auto image = reader.read();
+    if (image.isNull()) return {};
+    // Keep the top of a page: that is where its character shows.
+    image = image.copy(QRect(QPoint((image.width() - target.width()) / 2, 0), target));
+    auto picture = QPixmap::fromImage(image);
+    picture.setDevicePixelRatio(scale);
+    return picture;
+}
+
+void StyleLibraryView::refreshThumbnails()
+{
+    if (!isVisible()) return;
+    const bool gallery = m_content->currentWidget() == m_gallery;
+    for (int i = 0; i < m_projects->count(); ++i) {
+        const auto project = m_store.project(m_library, m_projects->item(i)->data(Qt::UserRole).toString());
+        if (!project) continue;
+        m_projects->item(i)->setData(PictureRole, thumbnail(*project, SmallPicture));
+        if (gallery && i < m_gallery->count()) m_gallery->item(i)->setData(PictureRole, thumbnail(*project, LargePicture));
+    }
+}
+
+void StyleLibraryView::setPreviewWidth(int width)
+{
+    m_web->setMaximumWidth(width ? width : QWIDGETSIZE_MAX);
+    m_previewStatus->setText(width ? QStringLiteral("按 %1 像素宽显示").arg(width) : QStringLiteral("按窗口宽度显示"));
+}
+
+void StyleLibraryView::showPoster(const QString& message)
+{
+    m_poster->setImage(m_current && isVisible() ? QPixmap(m_store.previewPath(m_library, m_current->id)) : QPixmap());
+    m_poster->setCaption(message);
+}
+
 void StyleLibraryView::setNavigationWidth(int width) { m_navigation->setFixedWidth(width); }
 void StyleLibraryView::setNavigationVisible(bool visible) { m_navigation->setVisible(visible); }
 
@@ -432,6 +806,8 @@ void StyleLibraryView::showEvent(QShowEvent* event)
     m_dataVersion = m_store.dataVersion();
     m_updates->start();
     refreshAssets();
+    if (auto* picture = findChild<QLabel*>("styleEmptyPicture")) picture->setPixmap(drawEmptyPicture(devicePixelRatioF()));
+    refreshThumbnails();
     startPreview();
 }
 
@@ -440,7 +816,10 @@ void StyleLibraryView::hideEvent(QHideEvent* event)
     suspendPreview();
     m_updates->stop();
     m_assetImage->setImage({});
+    m_poster->setImage({});
     for (int row = 0; row < m_assets->count(); ++row) m_assets->item(row)->setIcon({});
+    for (auto* list : {m_projects, m_gallery})
+        for (int row = 0; row < list->count(); ++row) list->item(row)->setData(PictureRole, {});
     QWidget::hideEvent(event);
 }
 
@@ -457,7 +836,7 @@ void StyleLibraryView::refreshExternalChanges()
     QString error;
     const auto version = m_store.dataVersion(&error);
     if (version < 0) {
-        m_message->setText(error.isEmpty() ? QStringLiteral("无法检查资料库更新。") : error);
+        say(error.isEmpty() ? QStringLiteral("无法检查资料库更新。") : error);
         return;
     }
     if (version == m_dataVersion) return;
@@ -475,20 +854,25 @@ void StyleLibraryView::refreshProjects(const QString& preferred, bool reloadCurr
     const auto keep = preferred.isEmpty() && m_current ? m_current->id : preferred;
     const QSignalBlocker blocker(m_projects);
     m_projects->clear();
+    m_gallery->clear();
     QString error;
     const auto projects = m_store.projects(m_library, m_search->text(), &error);
     int selected = -1;
     for (const auto& project : projects) {
         if (!m_filter->currentData().toString().isEmpty()
             && m_filter->currentData().toString() != frontendStageKey(project.stage)) continue;
-        auto* item = new QListWidgetItem(project.name + "\n" + frontendStageName(project.stage)
-            + (project.stale ? QStringLiteral(" · 待复核") : QString()), m_projects);
-        item->setData(Qt::UserRole, project.id);
-        item->setToolTip(locationLabel(project));
-        item->setSizeHint(QSize(200, 68));
+        for (auto* list : {m_projects, m_gallery}) {
+            auto* item = new QListWidgetItem(project.name, list);
+            item->setData(Qt::UserRole, project.id);
+            item->setData(StageRole, int(project.stage));
+            item->setData(StaleRole, project.stale);
+            item->setData(DescriptionRole, project.description.simplified());
+            item->setToolTip(locationLabel(project));
+        }
         if (project.id == keep) selected = m_projects->count() - 1;
     }
     m_count->setText(QString::number(m_projects->count()));
+    refreshThumbnails();
     // Filtering leaves the open project and any pending edits intact.
     if (!m_current && selected < 0 && m_projects->count()) selected = 0;
     m_projects->setCurrentRow(selected);
@@ -501,7 +885,7 @@ void StyleLibraryView::refreshProjects(const QString& preferred, bool reloadCurr
         }
         loadProject(id, m_current && m_current->id == id);
     }
-    if (!error.isEmpty()) m_message->setText(error);
+    if (!error.isEmpty()) say(error);
 }
 
 void StyleLibraryView::selectProject(const QString& id)
@@ -525,11 +909,15 @@ void StyleLibraryView::loadProject(const QString& id, bool keepTab)
     suspendPreview();
     m_loading = true;
     m_current = m_store.project(m_library, id);
-    m_message->clear();
-    m_content->setCurrentIndex(m_current ? 1 : 0);
+    say({});
+    if (!m_galleryButton->isChecked() || !m_current) {
+        const QSignalBlocker blocker(m_galleryButton);
+        m_galleryButton->setChecked(false);
+        m_content->setCurrentIndex(m_current ? 1 : 0);
+    }
+    m_galleryButton->setEnabled(m_current.has_value());
+    refreshHeader();
     if (!m_current) {
-        m_heading->setText(QStringLiteral("网页资料库"));
-        m_stageLabel->clear();
         m_currentAssets.clear();
         m_title->clear();
         m_entry->clear();
@@ -543,10 +931,6 @@ void StyleLibraryView::loadProject(const QString& id, bool keepTab)
         return;
     }
     const auto& project = *m_current;
-    m_heading->setText(QStringLiteral("网页资料库 / ") + project.name);
-    m_heading->setToolTip(project.name);
-    m_stageLabel->setText(frontendStageName(project.stage)
-        + (project.stale ? QStringLiteral(" · 待复核") : QString()));
     m_title->setText(project.name);
     m_entry->setText(project.entry);
     m_description->setPlainText(project.description);
@@ -609,12 +993,12 @@ bool StyleLibraryView::saveProject()
     project.stage = *frontendStage(m_stage->currentData().toString());
     QString error;
     if (!m_store.updateProject(project, &error)) {
-        m_message->setText(error);
+        say(error);
         m_tabs->setCurrentIndex(Overview);
         return false;
     }
     refreshProjects(project.id);
-    m_message->setText(QStringLiteral("项目说明与前端阶段已保存。"));
+    say(QStringLiteral("项目说明与前端阶段已保存。"));
     return true;
 }
 
@@ -684,15 +1068,18 @@ void StyleLibraryView::resumePreview() { startPreview(); }
 
 void StyleLibraryView::startPreview()
 {
-    if (!m_current || m_loading || m_tabs->currentIndex() != Web || !isVisible() || m_paused) return;
+    if (!m_current || m_loading || m_tabs->currentIndex() != Web || !isVisible() || m_paused
+        || m_content->currentWidget() == m_gallery) return;
     if (m_web->running() && m_previewProject == m_current->id) return;
     if (m_current->entry.isEmpty()) {
-        m_previewStatus->setText(QStringLiteral("此项目尚未选择网页入口，可在“项目信息”中关联 HTML。"));
+        m_previewStatus->setText(QStringLiteral("尚未选择网页入口"));
+        showPoster(QStringLiteral("此项目还没有网页入口，可在“项目信息”里选择 HTML。"));
         return;
     }
     QString error;
     if (StyleLibraryStore::resolve(m_current->root, m_current->entry, &error).isEmpty()) {
-        m_previewStatus->setText(QStringLiteral("网页入口不可用：") + error);
+        m_previewStatus->setText(QStringLiteral("网页入口不可用"));
+        showPoster(QStringLiteral("网页入口不可用：") + error);
         return;
     }
     const auto snapshot = m_store.previewPath(m_library, m_current->id);
@@ -722,7 +1109,7 @@ void StyleLibraryView::addProject()
     StyleProjectInput input{name, root, entry};
     input.storage = *storage;
     const auto id = m_store.addProject(m_library, input, &error);
-    if (id.isEmpty()) m_message->setText(error);
+    if (id.isEmpty()) say(error);
     else {
         m_search->clear();
         m_filter->setCurrentIndex(0);
@@ -738,10 +1125,10 @@ void StyleLibraryView::chooseEntry()
     if (file.isEmpty()) return;
     const auto relative = QDir(m_current->root).relativeFilePath(file);
     QString error;
-    if (StyleLibraryStore::resolve(m_current->root, relative, &error).isEmpty()) m_message->setText(error);
+    if (StyleLibraryStore::resolve(m_current->root, relative, &error).isEmpty()) say(error);
     else {
         m_entry->setText(relative);
-        m_message->setText(QStringLiteral("入口已选择，点击保存后生效。"));
+        say(QStringLiteral("入口已选择，点击保存后生效。"));
     }
 }
 
@@ -751,7 +1138,7 @@ void StyleLibraryView::removeProject()
     if (NocturneDialogs::question(this, QStringLiteral("移除项目关联"),
         QStringLiteral("移除此项目及素材的库内登记？磁盘原文件保留。")) != QMessageBox::Yes) return;
     QString error;
-    if (!m_store.removeProject(m_library, m_current->id, &error)) m_message->setText(error);
+    if (!m_store.removeProject(m_library, m_current->id, &error)) say(error);
     else {
         m_current.reset();
         refreshProjects();
@@ -767,11 +1154,11 @@ void StyleLibraryView::preserveProject()
     QString error;
     const auto id = m_current->id;
     if (!m_store.preserveProject(m_library, id, &error)) {
-        m_message->setText(error);
+        say(error);
         resumePreview();
     } else {
         loadProject(id, true);
-        m_message->setText(QStringLiteral("已保存到夜航；原目录保留，副本随资料备份。"));
+        say(QStringLiteral("已保存到夜航；原目录保留，副本随资料备份。"));
     }
 }
 
@@ -783,7 +1170,7 @@ void StyleLibraryView::addAsset()
     if (file.isEmpty()) return;
     QString error;
     if (m_store.addAsset(m_library, m_current->id, QDir(m_current->root).relativeFilePath(file),
-        QFileInfo(file).completeBaseName(), "image", {}, &error).isEmpty()) m_message->setText(error);
+        QFileInfo(file).completeBaseName(), "image", {}, &error).isEmpty()) say(error);
     else refreshAssets();
 }
 
@@ -808,7 +1195,7 @@ void StyleLibraryView::chooseSource()
     QString error;
     const auto relative = QDir(m_current->root).relativeFilePath(file);
     if (StyleLibraryStore::resolve(m_current->root, relative, &error).isEmpty()) {
-        m_message->setText(error);
+        say(error);
         return;
     }
     if (m_sourceFiles->findText(relative) < 0) m_sourceFiles->addItem(relative);
@@ -825,5 +1212,5 @@ void StyleLibraryView::copyConfiguration()
     QApplication::clipboard()->setText("[mcp_servers.nocturne_styles]\ncommand = "
         + quoted(AiExchange::mcpExecutable())
         + "\nargs = [\"--mcp\", \"--style-library\", " + quoted(m_library) + "]\n");
-    m_message->setText(QStringLiteral("已复制此网页资料库的 Codex 配置。"));
+    say(QStringLiteral("已复制此网页资料库的 Codex 配置。"));
 }

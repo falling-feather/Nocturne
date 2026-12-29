@@ -60,6 +60,7 @@ add_library(NocturneWorkspace OBJECT
     src/Sky.h src/Sky.cpp src/SkyPaint.h src/SkyPaint.cpp
     src/HomeView.h src/HomeView.cpp src/HomeUi.cpp src/DepthRuler.h src/DepthRuler.cpp
     src/CommandPalette.h src/CommandPalette.cpp
+    src/QuickPanel.h src/QuickPanel.cpp
     src/StickyNoteWindow.h src/StickyNoteWindow.cpp
     src/WindowChrome.h src/WindowChrome.cpp
     src/CatalogUi.cpp src/StarMapView.h src/StarMapView.cpp

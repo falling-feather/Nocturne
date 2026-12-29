@@ -7,6 +7,14 @@
     <file alias="nocturne-64.png">nocturne-64.png</file>
     <file alias="nocturne-128.png">nocturne-128.png</file>
     <file alias="nocturne-256.png">nocturne-256.png</file>
+    <file alias="step-up-cool.png">step-up-cool.png</file>
+    <file alias="step-up-cool@2x.png">step-up-cool@2x.png</file>
+    <file alias="step-up-warm.png">step-up-warm.png</file>
+    <file alias="step-up-warm@2x.png">step-up-warm@2x.png</file>
+    <file alias="step-down-cool.png">step-down-cool.png</file>
+    <file alias="step-down-cool@2x.png">step-down-cool@2x.png</file>
+    <file alias="step-down-warm.png">step-down-warm.png</file>
+    <file alias="step-down-warm@2x.png">step-down-warm@2x.png</file>
     <file alias="tick-light.png">tick-light.png</file>
     <file alias="tick-light@2x.png">tick-light@2x.png</file>
     <file alias="tick-dark.png">tick-dark.png</file>

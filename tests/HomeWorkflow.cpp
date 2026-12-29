@@ -2,10 +2,12 @@
 #include "Database.h"
 #include "DepthRuler.h"
 #include "HomeView.h"
+#include "Appearance.h"
 #include "MainWindow.h"
 #include "NocturneStyle.h"
 #include "NoteEditor.h"
 #include "NotebookTree.h"
+#include "QuickPanel.h"
 #include "Sky.h"
 
 #include <QAbstractButton>
@@ -18,6 +20,7 @@
 #include <QLineEdit>
 #include <QListWidget>
 #include <QMenu>
+#include <QMenuBar>
 #include <QScrollBar>
 #include <QSettings>
 #include <QSqlDatabase>
@@ -221,6 +224,90 @@ bool runHomeTests(Database& db, const QString& output)
         QTest::keyClick(input, Qt::Key_Return);
         check(list->count() == 1 && !(list->item(0)->flags() & Qt::ItemIsEnabled), "no match is stated and cannot run");
     });
+
+    // The helm's panel
+    auto* helm = w.findChild<QToolButton*>("settingsButton");
+    helm->click();
+    settle(620);
+    auto* quick = w.findChild<QuickPanel*>("quickPanel");
+    if (!check(quick && quick->isVisible(), "the helm opens its panel")) return false;
+    auto piece = [&](const QString& name) {
+        auto* found = quick->findChild<QAbstractButton*>(name);
+        check(found && found->isVisible(), "a panel control is present");
+        return found;
+    };
+    check(piece("quickRow_manualBackupAction")->accessibleDescription() == "还没有备份", "a missing backup is stated");
+    check(piece("quickRow_storageSettingsAction")->accessibleDescription() == QDir::toNativeSeparators(db.dataDirectory()),
+          "the panel names the folder in use");
+    for (auto* child : quick->findChildren<QAbstractButton*>())
+        if (child->isVisible())
+            check(quick->rect().contains(QRect(child->mapTo(quick, QPoint()), child->size())), "panel controls stay inside");
+    for (const auto& id : QStringList{"harbor", "moonlight", "starsea", "redlamp", "night"}) {
+        piece("quickPalette_" + id)->click();
+        settle();
+        check(NocturneUi::theme().id == id && quick->isVisible(), "palettes change while the panel stays open");
+        frame(quick, "quick-" + id);
+    }
+    piece("quickLayout_reading")->click();
+    settle();
+    check(NocturneUi::profile().id == "reading" && quick->isVisible(), "layouts change while the panel stays open");
+    piece("quickLayout_voyage")->click();
+    piece("quickPalette_night")->setFocus(Qt::TabFocusReason);
+    QTest::keyClick(quick, Qt::Key_Down);
+    check(quick->focusWidget() && quick->focusWidget()->objectName() == "quickPalette_harbor", "arrow keys walk the panel");
+    piece("quickRow_focusAction")->click();
+    settle();
+    check(!quick->isVisible() && !w.findChild<QWidget*>("documentHeader")->isVisible(), "a setting closes the panel and runs");
+    action("focusAction");
+    w.findChild<QToolButton*>("themeButton")->click();
+    settle(620);
+    check(quick->isVisible() && !quick->findChild<QAbstractButton*>("quickRow_focusAction"), "the palette button shows looks only");
+    frame(quick, "quick-looks");
+    quick->close();
+    {
+        // Stills for the manual use invented state, never this machine's folders.
+        auto named = [&](const char* name) { return w.findChild<QAction*>(name); };
+        QList<QAction*> palettes, layouts;
+        for (const auto& palette : NocturneUi::availableThemes()) palettes.append(named(("theme_" + palette.id).toUtf8()));
+        for (const auto& id : NocturneUi::layoutIds()) layouts.append(named(("layout_" + id).toUtf8()));
+        using NocturneUi::Glyph;
+        const QList<QuickRow> sample{{named("focusAction"), Glyph::Focus, "F11"},
+            {named("hotkeySettingsAction"), Glyph::Key, "Ctrl+Alt+N"},
+            {named("manualBackupAction"), Glyph::Archive, "今天 09:12", named("openBackupDirectoryAction")},
+            {named("storageSpaceAction"), Glyph::Drive, "占用与压缩"},
+            {named("storageSettingsAction"), Glyph::Directory, "D:\\我的笔记"}};
+        for (const auto& id : {"night", "moonlight"}) {
+            trigger(QStringLiteral("theme_") + id);
+            QuickPanel still(&w);
+            still.setContent("资料已备份", "今天 09:12　盈凸月", palettes, layouts, sample,
+                             {named("appearanceSettingsAction"), named("commandPaletteAction")});
+            still.openBeside(helm);
+            settle(620);
+            frame(&still, QStringLiteral("manual-quick-") + id);
+        }
+        trigger("theme_night");
+    }
+    {
+        auto* bar = w.findChild<QMenuBar*>();
+        for (auto* entry : bar->actions()) {
+            entry->menu()->ensurePolished();
+            entry->menu()->resize(entry->menu()->sizeHint());
+            entry->menu()->grab().save(QDir(output).filePath("menu-" + QString::number(bar->actions().indexOf(entry)) + ".png"));
+            for (auto* command : entry->menu()->actions())
+                check(command->isSeparator() || !command->isEnabled() || command->isCheckable() || !command->icon().isNull(),
+                      "every menu command has a glyph");
+        }
+    }
+
+    // Pages that were never named are told apart by their first words.
+    {
+        NoteSummary plain;
+        plain.title = "新笔记";
+        plain.excerpt = "潮水退去以后，滩涂上留下一串脚印";
+        check(noteLabel(plain) == "新笔记：潮水退去以后，滩涂上留下一串脚印", "an unnamed page shows how it begins");
+        plain.title = "潮汐表";
+        check(noteLabel(plain) == "潮汐表" && openingWords(plain).isEmpty(), "a named page keeps its name alone");
+    }
 
     // User palettes
     QString error;

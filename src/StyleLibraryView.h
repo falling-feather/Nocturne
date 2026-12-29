@@ -9,12 +9,14 @@ class QHideEvent;
 class QLabel;
 class QLineEdit;
 class QListWidget;
+class QListWidgetItem;
 class QPlainTextEdit;
 class QPushButton;
 class QShowEvent;
 class QStackedWidget;
 class QTabWidget;
 class QTimer;
+class QToolButton;
 class StylePoster;
 class StylePreview;
 
@@ -59,6 +61,13 @@ private:
     void copyConfiguration();
     void refreshExternalChanges();
     QString locationLabel(const StyleProject& project) const;
+    void refreshHeader();
+    void say(const QString& message);
+    void showGallery(bool on);
+    void refreshThumbnails();
+    QPixmap thumbnail(const StyleProject& project, const QSize& size) const;
+    void setPreviewWidth(int width);
+    void showPoster(const QString& message);
 
     StyleLibraryStore m_store;
     QString m_library;
@@ -75,6 +84,12 @@ private:
     QLineEdit* m_search = nullptr;
     QComboBox* m_filter = nullptr;
     QListWidget* m_projects = nullptr;
+    QListWidget* m_gallery = nullptr;
+    QToolButton* m_galleryButton = nullptr;
+    QPushButton* m_confirm = nullptr;
+    QLabel* m_location = nullptr;
+    StylePoster* m_poster = nullptr;
+    QWidget* m_webFrame = nullptr;
     QLabel* m_heading = nullptr;
     QLabel* m_stageLabel = nullptr;
     QCheckBox* m_shared = nullptr;

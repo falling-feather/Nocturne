@@ -488,3 +488,8 @@ void MainWindow::showAppearance()
         applyTheme();
     }
 }
+
+void NocturneUi::paintLayout(QPainter& painter, const QRect& box, const LayoutProfile& design)
+{
+    drawLayout(painter, box, design);
+}

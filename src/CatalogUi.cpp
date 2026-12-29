@@ -441,6 +441,7 @@ void MainWindow::toggleStarMap()
         connect(m_starMap, &StarMapView::attributesRequested, this, &MainWindow::editItemMetadata);
         connect(m_starMap, &StarMapView::relationsRequested, this, &MainWindow::editItemRelations);
         connect(m_starMap, &StarMapView::notesVisibilityChanged, this, &MainWindow::refreshStarMap);
+        connect(m_starMap, &StarMapView::scopeClearRequested, this, [this] { m_folderFilter->setCurrentIndex(0); });
         connect(m_starMap, &StarMapView::sceneRequested, this, &MainWindow::refreshStarMap);
     }
     m_graphActive = true;
@@ -464,6 +465,7 @@ void MainWindow::refreshStarMap()
         setStatusMessage(error, true);
         return;
     }
+    m_starMap->setScoped(m_folderFilter->currentIndex() > 0);
     m_starMap->setCatalog(m_catalogFolders, m_noteList->summaries(), relations, m_folderFilter->currentText());
 }
 void MainWindow::leaveStarMap()

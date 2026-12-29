@@ -1,3 +1,4 @@
+#include "NocturneStyle.h"
 #include "StarMapView.h"
 #include <QApplication>
 #include <QCheckBox>
@@ -8,9 +9,12 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QLabel>
+#include <QLineEdit>
 #include <QMouseEvent>
+#include <QPixmap>
 #include <QPushButton>
 #include <QTimer>
+#include <QToolButton>
 #include <QWheelEvent>
 #include <algorithm>
 #include <cmath>
@@ -80,7 +84,7 @@ bool runStarMap3dTests(const QString &output)
     {
         FolderRecord folder;
         folder.id = i;
-        folder.name = QStringList{QStringLiteral("夜航"), QStringLiteral("星序"), QStringLiteral("洛水无岸"),
+        folder.name = QStringList{QStringLiteral("夜航"), QStringLiteral("潮汐表"), QStringLiteral("灯塔手记"),
                                   QStringLiteral("参考项目"), QStringLiteral("知识库")}[i - 1];
         folder.metadata = {stages[i - 1], MaterialPurpose::OwnProject};
         folders.append(folder);
@@ -109,6 +113,14 @@ bool runStarMap3dTests(const QString &output)
     if (!canvas)
         return false;
     auto *surface = canvas;
+    // The map is transparent around its sheet; give stills the hull it sits on in the app.
+    auto still = [&](const QString &name) {
+        QPixmap image(graph.size() * graph.devicePixelRatioF());
+        image.setDevicePixelRatio(graph.devicePixelRatioF());
+        image.fill(NocturneUi::theme().rail);
+        graph.render(&image);
+        return image.save(QDir(output).filePath(name));
+    };
     PaintCounter paints;
     surface->installEventFilter(&paints);
     auto mouse = [&](QEvent::Type type, QPoint point, Qt::MouseButton button, Qt::MouseButtons buttons,
@@ -173,7 +185,7 @@ bool runStarMap3dTests(const QString &output)
         reduce->setChecked(false);
     }
     fit();
-    check(graph.grab().save(QDir(output).filePath("Nocturne-star-map-3d.png")),
+    check(still("Nocturne-star-map-3d.png"),
           "three-dimensional graph screenshot saves");
     const QString frames = QDir(output).filePath("star-map-rotation");
     check(QDir().mkpath(frames), "rotation preview directory creates");
@@ -234,7 +246,7 @@ bool runStarMap3dTests(const QString &output)
     for (int frame = 0; frame < 12; ++frame)
         graph.grab();
     const double snapshotMeanMs = render.nsecsElapsed() / 12000000.0;
-    check(graph.grab().save(QDir(output).filePath("Nocturne-star-map-dense.png")),
+    check(still("Nocturne-star-map-dense.png"),
           "bounded dense screenshot saves");
     QList<ItemRelation> crowded;
     for (int i = 0; i < 102; ++i)
@@ -271,6 +283,117 @@ bool runStarMap3dTests(const QString &output)
                                            {"denseSnapshotMeanMs", snapshotMeanMs},
                                            {"wakeCycles", 20}})
                      .toJson());
+    // A library shaped like a real one: a few large groups, one deep family, many small ones, loose notes.
+    {
+        QList<FolderRecord> groups;
+        QList<NoteSummary> pages;
+        const QStringList names{QStringLiteral("codex资料库"), QStringLiteral("航行日记"), QStringLiteral("灵感手册"),
+                                QStringLiteral("课程与考试"), QStringLiteral("项目航图"), QStringLiteral("读书"),
+                                QStringLiteral("旅行"), QStringLiteral("菜谱"), QStringLiteral("收据与保修")};
+        const QStringList inner{QStringLiteral("资料架"), QStringLiteral("项目指引"), QStringLiteral("夜航"),
+                                QStringLiteral("潮汐表"), QStringLiteral("灯塔手记"), QStringLiteral("参考项目"),
+                                QStringLiteral("前端风格"), QStringLiteral("设计规范"), QStringLiteral("会议记录"),
+                                QStringLiteral("归档"), QStringLiteral("部署说明"), QStringLiteral("素材来源")};
+        const QList<int> amounts{18, 64, 31, 40, 9, 22, 12, 6, 3};
+        qint64 next = 5000;
+        auto fill = [&](qint64 group, int amount) {
+            for (int i = 0; i < amount; ++i)
+            {
+                NoteSummary page;
+                page.id = next++;
+                page.folderId = group;
+                page.title = QStringList{QStringLiteral("潮汐与月相的关系"), QStringLiteral("旧码头的灯"), QStringLiteral("周末计划"),
+                                         QStringLiteral("界面配色对照"), QStringLiteral("夜班渡轮时刻"), QStringLiteral("缆绳与绳结")}[i % 6];
+                page.excerpt = QStringLiteral("离开码头时，天边还剩一线蓝。风穿过缆绳，发出很低的嗡鸣，船舷下的水声近得像翻书。");
+                page.updatedAt = QDateTime::currentDateTimeUtc().addSecs(-3600 * i * 13);
+                page.metadata.stage = workStages()[(i * 7 + group) % 5];
+                pages.append(page);
+            }
+        };
+        for (int i = 0; i < names.size(); ++i)
+        {
+            groups.append({i + 1, 0, names[i], i, {workStages()[i % 5], {}}});
+            fill(i + 1, amounts[i]);
+        }
+        for (int i = 0; i < inner.size(); ++i)
+        {
+            groups.append({20 + i, i < 7 ? 1 : i < 10 ? 20 : 5, inner[i], i, {workStages()[(i + 2) % 5], {}}});
+            fill(20 + i, 3 + i * 5 % 17);
+        }
+        fill(0, 26);
+        const QList<ItemRelation> ties{{{ItemKind::Folder, 5}, {ItemKind::Folder, 22}},
+                                       {{ItemKind::Note, 5003}, {ItemKind::Note, 5040}},
+                                       {{ItemKind::Note, 5003}, {ItemKind::Folder, 3}}};
+        graph.show();
+        graph.setCatalog(groups, pages, ties, QStringLiteral("全部笔记"));
+        settle(600);
+        check(graph.nodeCount() == groups.size() + pages.size(), "every group and note has a star");
+        for (int i = 0; i < groups.size(); ++i)
+        {
+            const auto at = graph.viewportPosition({ItemKind::Folder, groups[i].id});
+            check(surface->rect().adjusted(20, 20, -20, -20).contains(at), "the opening view holds every group");
+            for (int k = i + 1; k < groups.size(); ++k)
+                check(QLineF(at, graph.viewportPosition({ItemKind::Folder, groups[k].id})).length() > 34,
+                      "groups never pile onto each other");
+        }
+        check(still("Nocturne-star-map-library.png"), "library view saves");
+        auto *card = graph.findChild<QWidget *>("starMapCard");
+        auto *search = graph.findChild<QLineEdit *>("starMapSearch");
+        auto *matches = graph.findChild<QLabel *>("starMapMatches");
+        check(card && !card->isVisible() && search && matches, "nothing is described before a star is chosen");
+        const ItemKey tied{ItemKind::Note, 5003}, family{ItemKind::Folder, 1};
+        mouse(QEvent::MouseButtonPress, graph.viewportPosition(family), Qt::LeftButton, Qt::LeftButton);
+        mouse(QEvent::MouseButtonRelease, graph.viewportPosition(family), Qt::LeftButton, Qt::NoButton);
+        settle(850);
+        check(card->isVisible() && card->findChild<QLabel *>("starCardTitle")->text() == names[0],
+              "a chosen group is described beside the map");
+        check(surface->rect().contains(card->geometry()), "the description stays on the map");
+        check(still("Nocturne-star-map-group.png"), "group view saves");
+        const ItemKey member{ItemKind::Folder, 20};
+        const auto start = graph.viewportPosition(family), beside = graph.viewportPosition(member);
+        drag(start, start + QPoint(40, 24));
+        // Members at another depth travel a little more or less on screen.
+        check(QLineF(graph.viewportPosition(member) - beside, graph.viewportPosition(family) - start).length() < 20 &&
+                  QLineF(graph.viewportPosition(member), beside).length() > 25,
+              "dragging a group carries its family");
+        fit();
+        check(!card->isVisible(), "the full view clears the choice");
+        const auto palette = NocturneUi::theme().id;
+        NocturneUi::setTheme("moonlight");
+        qApp->setStyleSheet(NocturneUi::styleSheet());
+        settle(40);
+        check(still("Nocturne-star-map-moonlight.png"), "light view saves");
+        NocturneUi::setTheme(palette);
+        qApp->setStyleSheet(NocturneUi::styleSheet());
+        search->setText(QStringLiteral("旧码头"));
+        check(matches->text().contains(QStringLiteral("处")), "finding by name counts the stars");
+        check(still("Nocturne-star-map-search.png"), "search view saves");
+        QMetaObject::invokeMethod(search, "returnPressed");
+        settle(850);
+        check(card->isVisible() && card->findChild<QLabel *>("starCardTitle")->text() == QStringLiteral("旧码头的灯"),
+              "Enter flies to a match");
+        search->setText("zzqq");
+        check(matches->text() == QStringLiteral("没有找到"), "an empty search says so");
+        search->clear();
+        graph.findChild<QToolButton *>("starStage_in_progress")->click();
+        check(still("Nocturne-star-map-stage.png"), "stage view saves");
+        graph.findChild<QToolButton *>("starStage_in_progress")->click();
+        fit();
+        mouse(QEvent::MouseButtonPress, graph.viewportPosition(tied), Qt::LeftButton, Qt::LeftButton);
+        mouse(QEvent::MouseButtonRelease, graph.viewportPosition(tied), Qt::LeftButton, Qt::NoButton);
+        settle(850);
+        check(card->findChildren<QPushButton *>("starCardLink").size() == 2, "a note lists what it is tied to");
+        check(still("Nocturne-star-map-note.png"), "note view saves");
+        const auto held = graph.viewportPosition(tied);
+        graph.setCatalog(groups, pages, ties, QStringLiteral("全部笔记"));
+        check(card->isVisible() && QLineF(held, graph.viewportPosition(tied)).length() < 3,
+              "editing from the map does not lose the reader's place");
+        graph.resize(680, 520);
+        settle(40);
+        fit();
+        check(still("Nocturne-star-map-small.png"), "small view saves");
+        graph.hide();
+    }
     surface->removeEventFilter(&paints);
     std::cerr << (ok ? "PASS" : "FAIL") << ": 3D star map interactions and resource lifecycle\n";
     return ok;

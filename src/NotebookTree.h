@@ -5,6 +5,10 @@
 #include <QHash>
 #include <QSet>
 
+// A page still called "新笔记" is told apart by how it begins.
+QString openingWords(const NoteSummary& note);
+QString noteLabel(const NoteSummary& note);
+
 class NotebookItem final : public QTreeWidgetItem {
 public:
     using QTreeWidgetItem::QTreeWidgetItem;

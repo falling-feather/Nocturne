@@ -732,6 +732,7 @@ void NoteEditor::contextMenuEvent(QContextMenuEvent* event)
             menu->addAction(QStringLiteral("删除当前列"), this, [table, cell] { table->removeColumns(cell.column(), 1); });
         }
     }
+    NocturneUi::dressMenu(menu);
     menu->exec(event->globalPos()); delete menu;
 }
 

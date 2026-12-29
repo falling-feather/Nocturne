@@ -19,6 +19,7 @@ class FolderComboBox;
 class DocumentOutline;
 class StyleLibraryView;
 class PdfReader;
+class QuickPanel;
 class StarMapView;
 class HomeView;
 class DepthRuler;
@@ -128,6 +129,7 @@ private:
     void chooseLatitude();
     void updateSky();
     void showCommandPalette();
+    void showQuickPanel(QWidget* button, bool everything);
     void revealSearch();
     void updateWorkspaceActions();
     bool applyReviewedMarkdown(const QJsonObject& entry, const QString& markdown, QString* error);
@@ -270,6 +272,8 @@ private:
     QList<QAction*> m_themeActions;
     QActionGroup* m_themeGroup = nullptr;
     QMenu* m_appearanceMenu = nullptr;
+    QMenu* m_settingsMenu = nullptr;
+    QuickPanel* m_quickPanel = nullptr;
     QString m_editorTheme;
     QList<QAction*> m_layoutActions;
     QToolButton* m_directorySwitch = nullptr;

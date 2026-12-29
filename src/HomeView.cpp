@@ -1,4 +1,5 @@
 #include "HomeView.h"
+#include "NotebookTree.h"
 #include "NocturneStyle.h"
 #include "SkyPaint.h"
 
@@ -399,7 +400,7 @@ void HomeView::rebuildRows()
     m_recentTitle->setVisible(!m_notes.isEmpty());
     for (int i = 0; i < std::min(notes, int(m_notes.size())); ++i) {
         const auto& note = m_notes[i];
-        auto* row = new HomeRow(HomeRow::Note, note.title.trimmed().isEmpty() ? QStringLiteral("无标题笔记") : note.title,
+        auto* row = new HomeRow(HomeRow::Note, noteLabel(note),
             m_folders.value(note.folderId).section(" / ", -1), shortTime(note.updatedAt), side);
         row->setToolTip(note.excerpt.left(120));
         connect(row, &QPushButton::clicked, this, [this, id = note.id] { emit openNote(id); });

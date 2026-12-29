@@ -169,7 +169,7 @@ void MainWindow::buildWorkspaceUi()
     auto* webLibrary = new QPushButton(QStringLiteral("网页资料库"), m_navigation);
     webLibrary->setObjectName("webLibrarySidebarButton");
     webLibrary->setAccessibleName(QStringLiteral("网页资料库"));
-    webLibrary->setToolTip(QStringLiteral("前端风格库 · 网页、参考图与素材"));
+    webLibrary->setToolTip(QStringLiteral("网页、参考图与素材"));
     webLibrary->setMinimumHeight(32);
     NocturneUi::setGlyph(webLibrary, NocturneUi::Glyph::Image);
     connect(webLibrary, &QPushButton::clicked, this, &MainWindow::showStyleLibrary);
@@ -213,7 +213,7 @@ void MainWindow::buildWorkspaceUi()
             auto* capture
                 = menu->addAction(QStringLiteral("选段生成便签"), this, &MainWindow::captureSelection);
             capture->setEnabled(m_sourceEditor->textCursor().hasSelection());
-            menu->exec(m_sourceEditor->mapToGlobal(point));
+            NocturneUi::dressMenu(menu); menu->exec(m_sourceEditor->mapToGlobal(point));
             delete menu;
         });
 }

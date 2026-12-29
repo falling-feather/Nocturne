@@ -10,6 +10,7 @@
 #include <QWidget>
 
 class QEvent;
+class QMenu;
 class QPaintEvent;
 
 namespace NocturneUi {
@@ -28,7 +29,9 @@ enum class Glyph {
     Plus, Close, Minimize, Maximize, Restore, Focus, Image, Bullet,
     Numbered, Pin, More, Trash, Chevron, ArrowLeft, Memory, Filter, Refresh, Constellation,
     ArrowRight, Directory, Format, Outline, AlignLeft, AlignCenter, AlignRight, ImageSize, Math, Tag,
-    Moon, Command
+    Moon, Command,
+    Import, Export, Archive, Drive, Key, History, Rename, Link, Mic, Table, Template, Power, Info, Eye,
+    Copy, Cut, Paste, Undo, Redo, Locate, Desktop, Tablet, Phone, Camera, Code, Play, Stop
 };
 
 const Theme& theme();
@@ -47,6 +50,9 @@ void applyPalette();
 QIcon icon(Glyph glyph, const QColor& color = QColor());
 void setGlyph(QObject* object, Glyph glyph);
 void refreshIcons(QWidget* root);
+// Gives every known command its glyph; the same command looks the same everywhere.
+void dressMenu(QMenu* menu);
+void menuCaption(QMenu* menu, const QString& text);
 
 constexpr int NoteTitleRole = Qt::UserRole + 10;
 

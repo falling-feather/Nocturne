@@ -1,6 +1,7 @@
 #include "NocturneStyle.h"
 #include "Appearance.h"
 #include "SkyPaint.h"
+#include "WindowChrome.h"
 
 #include <QAbstractButton>
 #include <QAbstractItemModel>
@@ -9,6 +10,8 @@
 #include <QFontDatabase>
 #include <QIconEngine>
 #include <QKeyEvent>
+#include <QLabel>
+#include <QMenu>
 #include <QMouseEvent>
 #include <QPainter>
 #include <QPainterPath>
@@ -16,6 +19,7 @@
 #include <QPixmapCache>
 #include <QStyleOptionViewItem>
 #include <QTranslator>
+#include <QWidgetAction>
 #include <initializer_list>
 
 namespace {
@@ -216,6 +220,89 @@ void drawGlyph(QPainter& p, NocturneUi::Glyph glyph)
     case G::Command:
         path.moveTo(5, 7); path.lineTo(10, 12); path.lineTo(5, 17); p.drawPath(path);
         p.drawLine(13, 17, 19, 17); break;
+    case G::Import: case G::Export:
+        path.moveTo(4, 14); path.lineTo(4, 20); path.lineTo(20, 20); path.lineTo(20, 14);
+        path.moveTo(12, 3.5); path.lineTo(12, 15);
+        if (glyph == G::Import) { path.moveTo(7.5, 10.5); path.lineTo(12, 15); path.lineTo(16.5, 10.5); }
+        else { path.moveTo(7.5, 8); path.lineTo(12, 3.5); path.lineTo(16.5, 8); }
+        p.drawPath(path); break;
+    case G::Archive:
+        p.drawRoundedRect(QRectF(3, 4, 18, 5), 1.2, 1.2);
+        path.moveTo(5, 9); path.lineTo(5, 20); path.lineTo(19, 20); path.lineTo(19, 9); p.drawPath(path);
+        p.drawLine(9.5, 13, 14.5, 13); break;
+    case G::Drive:
+        p.drawEllipse(QRectF(4, 3, 16, 5));
+        path.moveTo(4, 5.5); path.lineTo(4, 18.5); path.cubicTo(4, 22, 20, 22, 20, 18.5); path.lineTo(20, 5.5);
+        path.moveTo(4, 12); path.cubicTo(4, 15.4, 20, 15.4, 20, 12); p.drawPath(path); break;
+    case G::Key:
+        p.drawRoundedRect(QRectF(2.5, 6, 19, 12), 2, 2);
+        for (int x : {6, 10, 14, 18}) p.drawPoint(QPointF(x, 10));
+        p.drawLine(8, 14, 16, 14); break;
+    case G::History:
+        p.drawArc(QRectF(3.5, 3.5, 17, 17), 150 * 16, 320 * 16);
+        path.moveTo(3.5, 4.5); path.lineTo(4.2, 8.6); path.lineTo(8.3, 8);
+        path.moveTo(12, 7.5); path.lineTo(12, 12.4); path.lineTo(15.4, 14.4); p.drawPath(path); break;
+    case G::Rename:
+        path.moveTo(4, 20); path.lineTo(5, 15.5); path.lineTo(16, 4.5); path.lineTo(19.5, 8);
+        path.lineTo(8.5, 19); path.closeSubpath(); p.drawPath(path); p.drawLine(13.5, 7, 17, 10.5); break;
+    case G::Link:
+        p.save(); p.translate(12, 12); p.rotate(-45);
+        path.moveTo(-1, -3.4); path.lineTo(-6, -3.4); path.arcTo(QRectF(-9.4, -3.4, 6.8, 6.8), 90, 180); path.lineTo(-1, 3.4);
+        path.moveTo(1, -3.4); path.lineTo(6, -3.4); path.arcTo(QRectF(2.6, -3.4, 6.8, 6.8), 90, -180); path.lineTo(1, 3.4);
+        p.drawPath(path); p.drawLine(QPointF(-3.5, 0), QPointF(3.5, 0)); p.restore(); break;
+    case G::Mic:
+        p.drawRoundedRect(QRectF(9, 3, 6, 11), 3, 3);
+        path.moveTo(5.5, 11); path.cubicTo(5.5, 19.5, 18.5, 19.5, 18.5, 11); p.drawPath(path);
+        p.drawLine(QPointF(12, 17.4), QPointF(12, 21)); break;
+    case G::Table:
+        p.drawRoundedRect(QRectF(3, 4, 18, 16), 1.5, 1.5);
+        p.drawLine(3, 9, 21, 9); p.drawLine(3, 14.5, 21, 14.5); p.drawLine(10, 9, 10, 20); break;
+    case G::Template:
+        p.drawRoundedRect(QRectF(3, 3, 18, 18), 1.5, 1.5);
+        p.drawLine(3, 9, 21, 9); p.drawLine(10, 9, 10, 21); break;
+    case G::Power:
+        p.drawArc(QRectF(4, 5, 16, 16), 122 * 16, 296 * 16); p.drawLine(12, 3, 12, 11); break;
+    case G::Info:
+        p.drawEllipse(QRectF(3, 3, 18, 18)); p.drawLine(QPointF(12, 11), QPointF(12, 16.5));
+        p.drawEllipse(QPointF(12, 7.7), .4, .4); break;
+    case G::Eye:
+        path.moveTo(2, 12); path.cubicTo(6, 4.5, 18, 4.5, 22, 12); path.cubicTo(18, 19.5, 6, 19.5, 2, 12);
+        p.drawPath(path); p.drawEllipse(QPointF(12, 12), 3, 3); break;
+    case G::Copy:
+        p.drawRoundedRect(QRectF(8, 8, 12, 13), 1.5, 1.5);
+        path.moveTo(16, 4); path.lineTo(4, 4); path.lineTo(4, 17); p.drawPath(path); break;
+    case G::Cut:
+        p.drawEllipse(QPointF(6.5, 18), 2.8, 2.8); p.drawEllipse(QPointF(17.5, 18), 2.8, 2.8);
+        p.drawLine(QPointF(8, 15.6), QPointF(16.5, 3)); p.drawLine(QPointF(16, 15.6), QPointF(7.5, 3)); break;
+    case G::Paste:
+        p.drawRoundedRect(QRectF(5, 5, 14, 16), 1.5, 1.5); p.drawRoundedRect(QRectF(9, 3, 6, 4), 1, 1);
+        p.drawLine(9, 12, 15, 12); p.drawLine(9, 16, 13, 16); break;
+    case G::Undo: case G::Redo:
+        p.save();
+        if (glyph == G::Redo) { p.translate(24, 0); p.scale(-1, 1); }
+        path.moveTo(8, 4.5); path.lineTo(3.5, 9); path.lineTo(8, 13.5);
+        path.moveTo(3.5, 9); path.lineTo(14, 9); path.cubicTo(22, 9, 22, 20, 14, 20); path.lineTo(9, 20);
+        p.drawPath(path); p.restore(); break;
+    case G::Locate:
+        p.drawEllipse(QRectF(6, 6, 12, 12)); p.drawEllipse(QPointF(12, 12), 1, 1);
+        p.drawLine(12, 2, 12, 6); p.drawLine(12, 18, 12, 22); p.drawLine(2, 12, 6, 12); p.drawLine(18, 12, 22, 12); break;
+    case G::Desktop:
+        p.drawRoundedRect(QRectF(2.5, 4, 19, 12.5), 1.5, 1.5);
+        p.drawLine(QPointF(12, 16.5), QPointF(12, 20)); p.drawLine(8, 20, 16, 20); break;
+    case G::Tablet:
+        p.drawRoundedRect(QRectF(5, 3, 14, 18), 1.8, 1.8); p.drawLine(QPointF(10.5, 18), QPointF(13.5, 18)); break;
+    case G::Phone:
+        p.drawRoundedRect(QRectF(7.5, 2.5, 9, 19), 1.8, 1.8); p.drawLine(QPointF(11, 18.6), QPointF(13, 18.6)); break;
+    case G::Camera:
+        path.moveTo(3, 7.5); path.lineTo(7.5, 7.5); path.lineTo(9, 4.5); path.lineTo(15, 4.5); path.lineTo(16.5, 7.5);
+        path.lineTo(21, 7.5); path.lineTo(21, 19.5); path.lineTo(3, 19.5); path.closeSubpath(); p.drawPath(path);
+        p.drawEllipse(QPointF(12, 13), 3.6, 3.6); break;
+    case G::Code:
+        path.moveTo(8, 6); path.lineTo(2.5, 12); path.lineTo(8, 18); path.moveTo(16, 6); path.lineTo(21.5, 12); path.lineTo(16, 18);
+        p.drawPath(path); p.drawLine(QPointF(13.6, 4.5), QPointF(10.4, 19.5)); break;
+    case G::Play:
+        path.moveTo(7, 4.5); path.lineTo(19, 12); path.lineTo(7, 19.5); path.closeSubpath(); p.drawPath(path); break;
+    case G::Stop: p.drawRoundedRect(QRectF(6, 6, 12, 12), 1.5, 1.5); break;
     }
 }
 }
@@ -353,8 +440,72 @@ void refreshIcons(QWidget* root)
             setGlyph(object, static_cast<Glyph>(object->property("glyph").toInt()));
 }
 
+void menuCaption(QMenu* menu, const QString& text)
+{
+    auto* label = new QLabel(text, menu);
+    label->setObjectName(QStringLiteral("menuCaption"));
+    auto* caption = new QWidgetAction(menu);
+    caption->setDefaultWidget(label);
+    caption->setEnabled(false);
+    menu->addAction(caption);
+}
+
+void dressMenu(QMenu* menu)
+{
+    using G = Glyph;
+    // Matched from the start of the label, longest wording first where two overlap.
+    static const QList<QPair<QString, G>> vocabulary = {
+        {"新建桌面便签", G::Sticky}, {"新建笔记", G::Plus}, {"新建", G::Folder}, {"导入", G::Import}, {"导出", G::Export},
+        {"立即备份", G::Archive}, {"打开备份目录", G::Folder}, {"打开当前资料目录", G::Folder}, {"存储空间", G::Drive},
+        {"资料目录与迁移", G::Directory}, {"重命名", G::Rename}, {"移到回收站", G::Trash}, {"删除", G::Trash},
+        {"恢复中心", G::Refresh}, {"退出", G::Power}, {"航迹", G::History}, {"选段生成便签", G::Sticky},
+        {"查找", G::Search}, {"替换", G::Search}, {"语音", G::Mic}, {"图片", G::Image}, {"表格", G::Table}, {"插入表格", G::Table},
+        {"选区转为表格", G::Table}, {"LaTeX", G::Math}, {"转换", G::Math}, {"选区作为 LaTeX", G::Math}, {"编辑公式", G::Math},
+        {"插入公式", G::Math}, {"今夜", G::Moon}, {"网页资料库", G::Image}, {"AI 资料库", G::Memory}, {"AI 交接", G::Link},
+        {"笔记模板", G::Template}, {"刷新外部", G::Refresh}, {"查看最近刷新", G::Eye}, {"收舟入册", G::Book},
+        {"唤笺快捷键", G::Key}, {"航令", G::Command}, {"快捷键", G::Key}, {"备份与恢复", G::Info}, {"移动", G::ArrowRight},
+        {"属性与分类", G::Tag}, {"关联资料", G::Link}, {"管理 AI", G::Memory}, {"设为 AI", G::Memory}, {"重新关联", G::Locate},
+        {"保存目录副本", G::Archive}, {"取消此刷新", G::Refresh}, {"设置为刷新", G::Refresh}, {"置顶", G::Pin}, {"取消置顶", G::Pin},
+        {"在桌面打开", G::Desktop}, {"打开夜航", G::Moon}, {"打开", G::Eye}, {"聚焦", G::Locate}, {"查看", G::Eye}, {"标记完成", G::Todo},
+        {"恢复为待办", G::Undo}, {"定位正文", G::Locate}, {"设置待办", G::Todo}, {"取消这段待办", G::Close}, {"分级标题", G::Format},
+        {"段落对齐", G::AlignLeft}, {"编辑图片描述", G::Rename}, {"撤销", G::Undo}, {"重做", G::Redo}, {"剪切", G::Cut}, {"复制", G::Copy},
+        {"粘贴", G::Paste}, {"专注写作", G::Focus}, {"自定义外观", G::Palette}, {"只看", G::Filter}
+    };
+    static const QHash<QString, G> standard = {{"edit-undo", G::Undo}, {"edit-redo", G::Redo}, {"edit-cut", G::Cut},
+        {"edit-copy", G::Copy}, {"edit-paste", G::Paste}, {"edit-delete", G::Trash}};
+    for (auto* action : menu->actions()) {
+        if (auto* child = action->menu()) dressMenu(child);
+        if (action->isSeparator() || action->isCheckable() || action->property("glyph").isValid()) continue;
+        if (const auto known = standard.constFind(action->objectName()); known != standard.cend()) {
+            setGlyph(action, *known);
+            continue;
+        }
+        for (const auto& word : vocabulary)
+            if (action->text().startsWith(word.first)) { setGlyph(action, word.second); break; }
+    }
+}
+
+namespace {
+// Menus and drop-down lists are separate native windows; give them the hull's corners.
+class PopupCorners final : public QObject
+{
+public:
+    using QObject::QObject;
+    bool eventFilter(QObject* object, QEvent* event) override
+    {
+        if (event->type() == QEvent::Show && object->isWidgetType()
+            && (qobject_cast<QMenu*>(object) || object->inherits("QComboBoxPrivateContainer")))
+            WindowChrome::roundCorners(static_cast<QWidget*>(object));
+        return false;
+    }
+};
+}
+
 void applyPalette()
 {
+    static auto* corners = new PopupCorners(qApp);
+    static const bool watching = (qApp->installEventFilter(corners), true);
+    Q_UNUSED(watching)
     static auto* editingTranslator = new EditingTranslator(qApp);
     static const bool installed = qApp->installTranslator(editingTranslator);
     Q_UNUSED(installed)
@@ -432,9 +583,9 @@ QString styleSheet()
         QLineEdit:disabled { color: @muted; background: @sidebar; }
         QLineEdit#titleEdit { background: transparent; color: @heading; border: 0;
             padding: 0; font-family: "@display"; font-size: @typeSize; font-weight: 600; }
-        QLineEdit#searchEdit, QLineEdit#todoInput { background: @hover; border: 1px solid transparent;
+        QLineEdit#searchEdit, QLineEdit#todoInput, QLineEdit#styleProjectSearch { background: @hover; border: 1px solid transparent;
             padding: 6px 7px; border-radius: 9px; }
-        QLineEdit#searchEdit:focus, QLineEdit#todoInput:focus { background: @paper; border-color: @muted; }
+        QLineEdit#searchEdit:focus, QLineEdit#todoInput:focus, QLineEdit#styleProjectSearch:focus { background: @paper; border-color: @muted; }
         QPlainTextEdit, QTableView { background: @paper; border: 1px solid @border; gridline-color: @border; }
         QPlainTextEdit#sourceEditor { border: 0; font-family: "Consolas"; font-size: 12pt; }
         QTextEdit { background: @paper; color: @text; border: 0; font-size: 12pt; }
@@ -505,11 +656,19 @@ QString styleSheet()
         QMenuBar { background: transparent; color: @muted; padding: 0; spacing: 1px; font-size: 13px; }
         QMenuBar::item { background: transparent; color: @muted; padding: 7px 9px; border-radius: 7px; }
         QMenuBar::item:selected, QMenuBar::item:pressed { background: @hover; color: @heading; }
-        QMenu { background: @panel; color: @text; border: 1px solid @border; padding: 6px; font-size: 13px; }
-        QMenu::item { padding: 8px 34px 8px 14px; background: transparent; color: @text; border-radius: 6px; }
-        QMenu::item:selected { background: @selection; color: @heading; }
+        QMenu { background: @panel; color: @text; border: 0; padding: 7px; font-size: 13px; }
+        QMenu::item { padding: 8px 26px 8px 10px; background: transparent; color: @text; border-radius: 7px; }
+        QMenu::icon { padding-left: 10px; }
+        QMenu::item:selected { color: @heading; background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+            stop:0 @selection, stop:.55 @selected, stop:1 @panel); }
         QMenu::item:disabled { color: @muted; background: transparent; }
-        QMenu::separator { height: 1px; background: @border; margin: 6px 8px; }
+        QMenu::separator { height: 1px; margin: 6px 10px 6px 42px; background: qlineargradient(x1:0, y1:0, x2:1, y2:0,
+            stop:0 @border, stop:1 @panel); }
+        QLabel#menuCaption { color: @muted; font-family: "@serif"; font-size: 13px; padding: 9px 12px 4px 11px; background: transparent; }
+        QFrame#quickPanel { background: @panel; border: 0; }
+        QToolButton#quickSide { border-radius: 8px; padding: 0; }
+        QToolButton#quickLink { color: @muted; font-size: 12px; padding: 5px 9px; border-radius: 7px; }
+        QToolButton#quickLink:hover { color: @heading; }
         QToolTip { background: @panel; color: @text; border: 1px solid @border; padding: 6px 9px; }
 
         /* Lists */
@@ -549,6 +708,8 @@ QString styleSheet()
         QLabel#designHeading { color: @heading; font-family: "@serif"; font-size: 17px; font-weight: 600; }
         QLabel#designValue { color: @text; font: 14px "@instrument"; }
         QPushButton#resetDesign, QPushButton[textAction="true"] { background: transparent; color: @muted; border: 1px solid transparent; padding: 6px 1px; }
+        QWidget#styleLibraryBody QPushButton[textAction="true"] { padding: 6px 9px; }
+        QWidget#styleLibraryBody QPushButton[textAction="true"]:hover { background: @hover; }
         QPushButton#resetDesign:hover, QPushButton[textAction="true"]:hover { color: @heading; }
         QLabel#collectHeading, QLabel#hotkeyHeading { color: @heading; font-family: "@serif"; }
         QLabel#collectHint, QLabel#hotkeyHint, QLabel#hotkeyValidationLabel { color: @muted; font-size: 12px; }
@@ -556,6 +717,24 @@ QString styleSheet()
         QListWidget#collectStickyList { background: @paper; border: 1px solid @border; border-radius: 8px; }
         QListWidget#collectStickyList::item { color: @text; padding: 10px; border-bottom: 1px solid @border; }
         QListWidget#collectStickyList::item:selected { background: @selection; }
+        QDialog QTextEdit, QPlainTextEdit#voiceTranscript, QPlainTextEdit#formulaSource { border: 1px solid @border; border-radius: 9px; padding: 10px 12px; }
+        QDialog QListWidget::item { padding: 8px 10px; border-radius: 7px; }
+        QDialog QListWidget::item:selected { background: @selection; color: @heading; }
+        QDialog QListWidget { padding: 4px; }
+        QDialog QTreeWidget::item { padding: 7px 4px; }
+        QDialog QComboBox { background: @paper; border: 1px solid @border; }
+        QDialog QComboBox:focus { border-color: @muted; }
+        QAbstractSpinBox { background: @paper; color: @text; border: 1px solid @border; border-radius: 8px;
+            padding: 5px 24px 5px 9px; font-family: "@instrument", "@sans"; font-size: 13px; min-height: 20px;
+            selection-background-color: @selection; selection-color: @heading; }
+        QAbstractSpinBox:focus { border-color: @muted; }
+        QAbstractSpinBox::up-button, QAbstractSpinBox::down-button { subcontrol-origin: border; width: 22px;
+            border: 0; background: transparent; }
+        QAbstractSpinBox::up-button { subcontrol-position: top right; margin-top: 2px; }
+        QAbstractSpinBox::down-button { subcontrol-position: bottom right; margin-bottom: 2px; }
+        QAbstractSpinBox::up-button:hover, QAbstractSpinBox::down-button:hover { background: @hover; border-radius: 5px; }
+        QAbstractSpinBox::up-arrow { image: url(:/branding/step-up-@step.png); width: 10px; height: 11px; }
+        QAbstractSpinBox::down-arrow { image: url(:/branding/step-down-@step.png); width: 10px; height: 11px; }
         QCheckBox, QRadioButton { spacing: 8px; background: transparent; }
         QCheckBox::indicator, QListView::indicator, QTreeView::indicator, QRadioButton::indicator {
             width: 16px; height: 16px; background: @paper; border: 1px solid @muted; border-radius: 4px; }
@@ -612,20 +791,42 @@ QString styleSheet()
 
         /* Star map */
         QWidget#starMapView { background: transparent; }
-        QLabel#starMapSummary { color: @heading; font-size: 13px; }
-        QLabel#starMapLegend { color: @muted; font-size: 12px; }
+        QLabel#starMapTitle { color: @heading; font-family: "@serif"; font-size: 17px; font-weight: 600; }
+        QLabel#starMapSummary, QLabel#starMapMatches, QLabel#starMapHelp { color: @muted; font-size: 12px; }
+        QLineEdit#starMapSearch { background: @hover; border: 1px solid transparent; padding: 6px 7px; border-radius: 9px; }
+        QLineEdit#starMapSearch:focus { background: @paper; border-color: @muted; }
+        QToolButton[starStage="true"] { color: @muted; font-size: 12px; padding: 5px 9px; border-radius: 8px; }
+        QToolButton[starStage="true"]:hover { color: @heading; }
+        QToolButton[starStage="true"]:checked { color: @heading; background: @selected; }
+        QWidget#starMapLegend QCheckBox { color: @muted; font-size: 12px; }
+        QFrame#starMapCard { background: @panel; border: 1px solid @border; border-radius: 12px; }
+        QLabel#starCardTitle { color: @heading; font-family: "@serif"; font-size: 18px; font-weight: 600; }
+        QLabel#starCardNote { color: @muted; font-size: 12px; }
+        QLabel#starCardText { color: @text; font-size: 13px; }
+        QPushButton#starCardLink { background: transparent; border: 0; color: @text; text-align: left;
+            padding: 6px 7px; border-radius: 7px; font-size: 13px; }
+        QPushButton#starCardLink:hover { background: @hover; color: @heading; }
 
         /* Web library */
         QFrame#styleWorkspaceHeader { background: transparent; border: 0; border-bottom: 1px solid @border; }
-        QLabel#styleWorkspaceHeading { color: @heading; font-size: 15px; font-weight: 600; }
-        QLabel#styleStageBadge { color: @text; background: @selected; border-radius: 6px; padding: 5px 9px; font-size: 12px; }
+        QLabel#styleWorkspaceHeading { color: @heading; font-family: "@serif"; font-size: 19px; font-weight: 600; }
+        QLabel#styleProjectLocation { color: @muted; font-size: 12px; }
+        QLabel#styleStageBadge { color: @text; background: @selected; border-radius: 8px; padding: 5px 10px; font-size: 12px; }
         QLabel#stylePreviewStatus, QLabel#styleLibraryMessage, QLabel#styleAssetDetails,
         QLabel#styleProjectStatus { color: @muted; font-size: 12px; }
-        QLabel#styleLibraryEmpty, QLabel#stylePreviewPlaceholder { color: @muted; font-size: 16px; }
-        QListWidget#styleProjects { background: transparent; border: 0; outline: none; }
-        QListWidget#styleProjects::item { border: 0; border-radius: 8px; padding: 6px 10px; }
-        QListWidget#styleProjects::item:selected { background: @selected; color: @heading; }
-        QListWidget#styleProjects::item:hover { background: @hover; }
+        QLabel#styleLibraryEmpty { color: @heading; font-family: "@serif"; font-size: 22px; font-weight: 600; }
+        QLabel#stylePreviewPlaceholder { color: @text; font-size: 14px; }
+        QListWidget#styleProjects, QListWidget#styleGallery { background: transparent; border: 0; outline: none; }
+        QListWidget#styleGallery { padding: 10px 14px; }
+        QListWidget#styleAssets { background: transparent; border: 0; }
+        QListWidget#styleAssets::item { border-radius: 9px; padding: 8px 4px; color: @text; }
+        QListWidget#styleAssets::item:hover { background: @hover; }
+        QListWidget#styleAssets::item:selected { background: @selected; color: @heading; }
+        QWidget#styleOverview { background: transparent; }
+        QPushButton#returnToNotesButton { background: transparent; border: 1px solid transparent; color: @muted; padding: 6px 8px; }
+        QPushButton#returnToNotesButton:hover { background: @hover; color: @heading; }
+        QPushButton#addStyleProject { background: @primary; border: 1px solid @primary; border-radius: 9px; padding: 0; }
+        QPushButton#addStyleProject:hover { background: @primaryHover; border-color: @primaryHover; }
         QTabWidget#styleTabs::pane { border: 0; }
 
         /* AI library */
@@ -654,6 +855,7 @@ QString styleSheet()
         {"@accent", t.accent.name()}, {"@muted", t.muted.name()}, {"@hover", t.hover.name()},
         {"@title", t.titleBar.name()}, {"@paper", t.paper.name()}, {"@panel", t.panel.name()},
         {"@rail", t.rail.name()}, {"@text", t.text.name()},
+        {"@step", t.id == "redlamp" ? "warm" : "cool"},
         {"@tick", t.primaryText.lightness() > 128 ? "light" : "dark"},
         {"@veil", QStringLiteral("rgba(%1,%2,%3,150)").arg(t.rail.red()).arg(t.rail.green()).arg(t.rail.blue())}
     };

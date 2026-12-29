@@ -108,6 +108,8 @@ void MainWindow::showHistory()
     auto* restore = button(commands, dialog.body(), QStringLiteral("恢复此版本"), "restoreVersionButton");
     auto* copy = button(commands, dialog.body(), QStringLiteral("恢复为副本"), "restoreVersionCopyButton");
     auto* pin = button(commands, dialog.body(), QStringLiteral("保留 / 取消保留"), "pinVersionButton");
+    restore->setProperty("primaryAction", true);
+    commands->addStretch();
     auto* exportDiff = button(commands, dialog.body(), QStringLiteral("导出差异"), "exportDiffButton");
     layout->addLayout(commands);
     auto* retention = new QHBoxLayout;

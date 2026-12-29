@@ -23,6 +23,20 @@ public:
 };
 }
 
+QString openingWords(const NoteSummary& note)
+{
+    const auto title = note.title.trimmed();
+    if (!title.isEmpty() && title != QStringLiteral("新笔记")) return {};
+    return note.excerpt.simplified().left(28);
+}
+
+QString noteLabel(const NoteSummary& note)
+{
+    const auto title = note.title.trimmed().isEmpty() ? QStringLiteral("无标题笔记") : note.title.simplified();
+    const auto words = openingWords(note);
+    return words.isEmpty() ? title : title + QStringLiteral("：") + words;
+}
+
 NotebookTree::NotebookTree(QWidget* parent) : QTreeWidget(parent)
 {
     setColumnCount(2); setHeaderHidden(true); setRootIsDecorated(true);
@@ -125,6 +139,12 @@ void NotebookTree::drawRow(QPainter* painter, const QStyleOptionViewItem& option
     const auto textBox = row.adjusted(textLeft,0,-labelWidth,0);
     painter->drawText(textBox,Qt::AlignLeft|Qt::AlignVCenter,
                       painter->fontMetrics().elidedText(item->text(0),Qt::ElideRight,qMax(0,textBox.width())));
+    if (const auto words = item->data(NocturneUi::NoteTitleRole + 1).toString(); !folder && !words.isEmpty()) {
+        const int taken = painter->fontMetrics().horizontalAdvance(item->text(0)) + 10;
+        painter->setPen(t.muted);
+        painter->drawText(textBox.adjusted(taken,0,0,0),Qt::AlignLeft|Qt::AlignVCenter,
+                          painter->fontMetrics().elidedText(words,Qt::ElideRight,qMax(0,textBox.width()-taken)));
+    }
     if (!count.isEmpty()) {
         font.setFamily(instrumentFamily());
         font.setWeight(QFont::Normal);
@@ -185,6 +205,7 @@ void NotebookItem::updateNote(const NoteSummary& note, bool pinned)
     const auto title = trimmed.isEmpty() ? QStringLiteral("无标题笔记") : trimmed;
     QTreeWidgetItem::setText(0, pinned ? QStringLiteral("★ ") + title : title);
     setData(NocturneUi::NoteTitleRole, title);
+    setData(NocturneUi::NoteTitleRole + 1, openingWords(note));
     setData(Qt::UserRole + 1, note.bodyRevision);
     setData(Qt::UserRole + 3, note.folderId);
     setData(Qt::UserRole + 4, note.kind);

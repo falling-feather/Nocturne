@@ -77,6 +77,7 @@ bool runStyleWorkspaceNativeTests(Database& database, const QString& outputDirec
     const auto noteHtml = editor->toHtml();
     const auto position = editor->textCursor().position();
     window.findChild<QAction*>("styleLibraryAction")->trigger();
+    window.grab().save(QDir(outputDirectory).filePath("Nocturne-style-empty.png"));
     auto* view = window.findChild<StyleLibraryView*>("styleLibraryWorkspace");
     if (!check(view && view->isVisible() && !view->isWindow() && !QApplication::activeModalWidget(), "inline empty library")) return false;
     auto* preview = view->findChild<StylePreview*>();
@@ -131,7 +132,11 @@ bool runStyleWorkspaceNativeTests(Database& database, const QString& outputDirec
     pageImage.save(QDir(outputDirectory).filePath("Nocturne-style-webpage.png"));
     // QWidget::grab excludes WebView2's native child surface. Fill only that
     // exact rectangle with its real CapturePreview output for documentation.
+    auto* location = view->findChild<QLabel*>("styleProjectLocation");
+    const auto realLocation = location->text();
+    location->setText(QStringLiteral("示例项目，本机路径已隐藏"));
     auto workspaceImage = window.grab();
+    location->setText(realLocation);
     {
         QPainter painter(&workspaceImage);
         painter.drawImage(QRect(preview->mapTo(&window, QPoint()), preview->size()), pageImage);
@@ -146,6 +151,25 @@ bool runStyleWorkspaceNativeTests(Database& database, const QString& outputDirec
     check(IsChild(reinterpret_cast<HWND>(window.winId()), reinterpret_cast<HWND>(preview->winId())), "web preview belongs to the main window");
     check(!IsWindowVisible(reinterpret_cast<HWND>(window.winId())), "native test never displays a desktop window");
 #endif
+
+    // Narrow widths re-lay the live page, not a picture of it.
+    view->findChild<QToolButton*>("previewWidth_390")->click();
+    check(waitFor([&] { return preview->width() == 390; }, 1000), "phone width narrows the live page");
+    view->findChild<QToolButton*>("previewWidth_0")->click();
+    check(waitFor([&] { return preview->width() > 800; }, 1000), "full width returns");
+    auto* gallery = view->findChild<QListWidget*>("styleGallery");
+    auto* galleryButton = view->findChild<QToolButton*>("styleGalleryButton");
+    galleryButton->click();
+    check(waitFor([&] { return !preview->running(); }, 4500) && gallery->isVisible() && gallery->count() == 4,
+        "the gallery lays out every project and releases the browser");
+    window.grab().save(QDir(outputDirectory).filePath("Nocturne-style-gallery.png"));
+    loads = 0;
+    gallery->itemClicked(gallery->item([&] {
+        for (int row = 0; row < gallery->count(); ++row)
+            if (gallery->item(row)->data(Qt::UserRole).toString() == first) return row;
+        return 0;
+    }()));
+    check(!gallery->isVisible() && waitFor([&] { return loads > 0; }), "choosing a picture opens its page");
 
     tabs->setCurrentIndex(1);
     check(waitFor([&] { return !preview->running(); }, 4500), "assets tab releases the browser");
