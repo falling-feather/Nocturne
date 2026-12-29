@@ -194,14 +194,13 @@ std::optional<MemoryLibraryRecord> MemoryLibraryStore::ensureCodexLibrary(QStrin
         return {};
     const auto note = ensureNote(QStringLiteral("项目说明"),
         QStringLiteral("<h1>夜航 · 项目说明</h1><p>原生 C++ / Qt 桌面软件，提供日常便笺、文档阅读编辑与受控 "
-                       "AI 知识库。</p><p>本轮试用持续 AI "
-                       "记忆组和星海主题。当前阶段及下一步以资料库管理页的项目记录为准；此前公开版本为 "
-                       "v0.3.0。</p><h2>资料边界</"
+                       "AI 知识库。</p><p>这是一个示例项目。可以在项目航图里记录进度、下一步和作为依据的笔记。"
+                       "</p><h2>资料边界</"
                        "h2><p>"
                        "项目原始开发文档仍保留在原目录。需要共享时由用户明确加入本资料库；本说明不会自动读取"
                        "其他项目。</p>"),
         QStringLiteral(
-            "夜航：原生 C++ / Qt 日常便笺、文档阅读编辑与受控 AI 知识库。本轮试用持续记忆组和星海主题。"),
+            "夜航提供便笺、文档阅读编辑与受控 AI 知识库。在项目航图里记录进度、下一步和作为依据的笔记。"),
         project);
     if (!note)
         return {};
@@ -214,7 +213,7 @@ std::optional<MemoryLibraryRecord> MemoryLibraryStore::ensureCodexLibrary(QStrin
         MemoryProject p;
         p.folderId = project;
         p.stage = QStringLiteral("试用中");
-        p.nextAction = QStringLiteral("验收资料库范围、建议审核与星海主题");
+        p.nextAction = QStringLiteral("选择一篇笔记作为项目依据");
         p.evidenceId = 0; // Initial project metadata is a starter record awaiting the user's evidence review.
         if (!saveProject(value->id, p, error))
             return {};

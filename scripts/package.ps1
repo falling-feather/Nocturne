@@ -14,7 +14,7 @@ $qtBin = Join-Path $qtRoot 'bin'
 $qtPlugins = Join-Path $qtRoot 'share\qt6\plugins'
 $ldd = 'D:\msys64\usr\bin\ldd.exe'
 $distRoot = Join-Path $repoRoot 'dist'
-$cmakeContents = Get-Content -LiteralPath (Join-Path $repoRoot 'CMakeLists.txt') -Raw
+$cmakeContents = Get-Content -LiteralPath (Join-Path $repoRoot 'CMakeLists.txt') -Raw -Encoding utf8
 if ($cmakeContents -notmatch 'project\s*\(Nocturne\s+VERSION\s+([0-9]+\.[0-9]+\.[0-9]+)') {
     throw '无法从 CMakeLists.txt 解析夜航版本号。'
 }
@@ -120,7 +120,9 @@ foreach ($licenseDirectory in Get-ChildItem -LiteralPath $mathLicenses -Director
     Copy-Item -LiteralPath $licenseDirectory.FullName -Destination (Join-Path $resolvedPackage 'licenses') -Recurse -Force
 }
 Copy-Item -LiteralPath (Join-Path $repoRoot 'THIRD_PARTY_NOTICES.md') -Destination $resolvedPackage
-Copy-Item -LiteralPath (Join-Path $repoRoot 'packaging\QUICKSTART.txt') -Destination $resolvedPackage
+$quickStart = Get-Content -LiteralPath (Join-Path $repoRoot 'packaging\QUICKSTART.txt') -Raw -Encoding utf8
+$quickStart.Replace('@PROJECT_VERSION@', $appVersion) |
+    Set-Content -LiteralPath (Join-Path $resolvedPackage 'QUICKSTART.txt') -Encoding utf8 -NoNewline
 
 $files = Get-ChildItem -LiteralPath $resolvedPackage -Recurse -File
 $totalBytes = ($files | Measure-Object -Property Length -Sum).Sum

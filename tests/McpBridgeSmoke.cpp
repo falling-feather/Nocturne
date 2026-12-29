@@ -36,7 +36,7 @@ int worker(const QStringList& args) {
             {"worker",QString::number(QCoreApplication::applicationPid())},{"scope",args.value(args.indexOf("--library")+1)}});
         output.write(QJsonDocument(response).toJson(QJsonDocument::Compact)+'\n');output.flush();
     }
-    append(root+"/exits","eof");return 0;
+    append(root+"/exits",QByteArray::number(QCoreApplication::applicationPid()));return 0;
 }
 QJsonObject exchange(QProcess& process,const QJsonObject& request) {
     process.write(QJsonDocument(request).toJson(QJsonDocument::Compact)+'\n');process.waitForBytesWritten(2000);
@@ -61,10 +61,21 @@ int main(int argc,char** argv) {
     QThread::msleep(250);check(read(directory.filePath("starts")).isEmpty(),"idle transport does not start any backend");
     const auto init=exchange(process,request(1,"initialize",{{"protocolVersion","2024-11-05"}}));
     check(init.value("id")==1&&init.contains("result"),"initial handshake forwards unchanged");
+    // The host may pause between initialize and its first request.
+    auto waitForExit=[&](const QByteArray& pid) {
+        if(pid.isEmpty()) return false;
+        QElapsedTimer timeout;timeout.start();
+        while(timeout.elapsed()<5000){
+            if(read(directory.filePath("exits")).split('\n').contains(pid)) return true;
+            QThread::msleep(30);
+        }
+        return false;
+    };
+    check(waitForExit(read(directory.filePath("starts")).trimmed()),"initial worker exits before tools/list");
     const auto first=exchange(process,request(2,"tools/list"));
     const auto firstPid=first.value("result").toObject().value("worker");
-    QElapsedTimer idle;idle.start();while(read(directory.filePath("exits")).isEmpty()&&idle.elapsed()<5000)QThread::msleep(30);
-    check(!read(directory.filePath("exits")).isEmpty()&&process.state()==QProcess::Running,"backend exits on idle while client transport remains connected");
+    check(waitForExit(firstPid.toString().toUtf8())&&process.state()==QProcess::Running,
+          "the worker that served tools/list exits on idle while the client remains connected");
     const auto second=exchange(process,request(3,"tools/call",{{"text",QStringLiteral("星海 · λ · 🌙")}}));
     const auto result=second.value("result").toObject();
     check(result.value("worker")!=firstPid&&!result.isEmpty(),"cold call restarts and reinitializes a new backend");

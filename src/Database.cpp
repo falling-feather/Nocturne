@@ -1,4 +1,5 @@
 #include "Database.h"
+#include "BackupManager.h"
 #include "ManagedStorage.h"
 #include "WorkspaceStore.h"
 #include "MemoryLibrary.h"
@@ -22,6 +23,7 @@
 #include <QUuid>
 
 #include <algorithm>
+#include <limits>
 
 namespace {
 
@@ -482,9 +484,11 @@ bool Database::open(QString *error)
         return false;
     }
 
-    int previousSchemaVersion = 0;
-    if (pragma.exec(QStringLiteral("PRAGMA user_version")) && pragma.next())
-        previousSchemaVersion = pragma.value(0).toInt();
+    if (!pragma.exec(QStringLiteral("PRAGMA user_version")) || !pragma.next()) {
+        setError(error, queryError(QStringLiteral("无法读取数据库版本"), pragma));
+        return false;
+    }
+    const int previousSchemaVersion = pragma.value(0).toInt();
     pragma.finish();
 
     if (previousSchemaVersion > kSchemaVersion) {
@@ -498,6 +502,26 @@ bool Database::open(QString *error)
     if (previousSchemaVersion < kSchemaVersion) {
         if (!beginTransaction(database, error))
             return false;
+
+        // Even the earliest unversioned notebooks have a notes table. A fresh
+        // database has none. Take the snapshot before the first schema change.
+        if (!pragma.exec("SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='notes')")
+            || !pragma.next()) {
+            setError(error, queryError(QStringLiteral("无法确认旧笔记库状态"), pragma));
+            database.rollback();
+            return false;
+        }
+        const bool existingNotebook = pragma.value(0).toBool();
+        pragma.finish();
+        if (existingNotebook) {
+            const auto snapshot = BackupManager(dataDirectory_).create(
+                BackupKind::Manual, QDateTime::currentDateTimeUtc(), std::numeric_limits<int>::max());
+            if (!snapshot.success) {
+                database.rollback();
+                setError(error, QStringLiteral("升级前备份失败，原笔记库未升级。%1").arg(snapshot.error));
+                return false;
+            }
+        }
 
         const QStringList baseSchemaStatements = {
             QStringLiteral(

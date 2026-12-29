@@ -2,6 +2,7 @@
 
 #include <QCoreApplication>
 #include <QDir>
+#include <QFile>
 #include <QSqlDatabase>
 #include <QSqlError>
 #include <QSqlQuery>
@@ -108,6 +109,23 @@ int main(int argc, char* argv[])
     const QString testDataDirectory = QStandardPaths::writableLocation(
         QStandardPaths::AppLocalDataLocation);
     ok &= seedLegacyDatabase(testDataDirectory);
+    const QDir profile(testDataDirectory);
+    const QDir backups(profile.filePath("backups"));
+    QFile attachment(profile.filePath("attachments/sample.txt"));
+    ok &= check(profile.mkpath("attachments") && attachment.open(QIODevice::WriteOnly)
+                    && attachment.write("original") == 8, "seed legacy attachment");
+    attachment.close();
+    // A failed backup must leave even an unversioned legacy database recoverable.
+    {
+        QFile blocker(backups.path());
+        if (!check(blocker.open(QIODevice::WriteOnly | QIODevice::NewOnly), "block backup location"))
+            return 1;
+        blocker.close();
+        Database blocked;
+        QString reason;
+        ok &= check(!blocked.open(&reason) && !reason.isEmpty(), "refuse migration without a backup");
+        ok &= check(blocker.remove(), "remove only the test-owned blocker");
+    }
 
     qint64 editedNoteId = 0;
     qint64 stickyId = 0;
@@ -117,6 +135,26 @@ int main(int argc, char* argv[])
         Database database;
         QString error;
         ok &= check(database.open(&error), "legacy database migrates and opens");
+        const auto snapshots = backups.entryList({"NocturneBackup-manual-*"}, QDir::Dirs);
+        ok &= check(snapshots.size() == 1, "create exactly one snapshot before migration");
+        if (snapshots.size() == 1) {
+            const QDir copy(backups.filePath(snapshots.front()));
+            QFile file(copy.filePath("attachments/sample.txt"));
+            ok &= check(file.open(QIODevice::ReadOnly) && file.readAll() == "original",
+                        "upgrade snapshot keeps attachment bytes");
+            {
+                auto old = QSqlDatabase::addDatabase("QSQLITE", "beforeUpgrade");
+                old.setConnectOptions("QSQLITE_OPEN_READONLY");
+                old.setDatabaseName(copy.filePath("notebook.sqlite3"));
+                ok &= check(old.open(), "pre-upgrade snapshot opens");
+                QSqlQuery q(old);
+                ok &= check(q.exec("SELECT html FROM notes WHERE id=1") && q.next()
+                             && q.value(0).toString()=="<p>旧正文</p>", "snapshot retains legacy HTML");
+                ok &= check(q.exec("SELECT value FROM settings WHERE key='quick_note'") && q.next()
+                             && q.value(0).toString()=="迁移便签内容", "snapshot precedes sticky migration");
+            }
+            QSqlDatabase::removeDatabase("beforeUpgrade");
+        }
         if (!ok) {
             std::cerr << error.toStdString() << '\n';
             return 1;
@@ -329,6 +367,8 @@ int main(int argc, char* argv[])
                     "todo survives restart");
     }
 
+    ok &= check(backups.entryList({"NocturneBackup-manual-*"}, QDir::Dirs).size() == 1,
+                "reopening the current schema does not duplicate the upgrade backup");
     const QString normalizedTestPath = QDir::cleanPath(testDataDirectory);
     const QString normalizedTestRoot = QDir::cleanPath(
         QStandardPaths::writableLocation(QStandardPaths::GenericDataLocation));
