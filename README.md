@@ -10,6 +10,10 @@
 
 ![新界面的夜航布局](doc/image/Nocturne-observatory-voyage.png)
 
+**工作区 · 弹窗、星图与网页资料库**　左下角舵轮打开[设置面板](doc/image/Nocturne-quick-panel.png)，直接看到备份时间和当前配色。[星图](doc/image/Nocturne-star-chart.png)把每个分组画成一个星系，可搜索、按阶段筛选。[网页资料库](doc/image/Nocturne-web-gallery.png)增加画廊与手机、平板预览宽度。尚未同步日常桌面，也不在公开下载包中。
+
+![星图](doc/image/Nocturne-star-chart.png)
+
 **自定义外观**　点击右上角“外观”或按 `Ctrl+,`。选择[夜航](doc/image/Nocturne-voyage.png)、[静读](doc/image/Nocturne-reading.png)或[工作台](doc/image/Nocturne-desk.png)，再搭配五种内置配色。调整书写区宽度、目录、工具栏和月光浓度时可即时预览。每套布局单独记住设置。切换布局保留当前笔记、选区和撤销记录。
 
 ![夜航外观设置](doc/image/Nocturne-appearance.png)
